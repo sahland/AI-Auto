@@ -1,0 +1,46 @@
+=== AI-AUTO TOKENIZATION LAB ===
+tiktoken: 0.14.0
+Measurement: estimated text tokens
+Actual model token usage: not measured
+
+=== EXP-002: Instruction formats ===
+Variant                 Bytes    Chars    o200k   cl100k
+Plain text                254      254       41       41
+Markdown                  281      281       49       49
+JSON pretty               322      322       62       62
+JSON compact              284      284       46       45
+YAML                      291      291       54       54
+
+=== EXP-003: Instruction language ===
+Variant                 Bytes    Chars    o200k   cl100k
+English                   254      254       41       41
+Russian                   532      288       76      116
+
+=== EXP-004: Instruction verbosity ===
+Variant                 Bytes    Chars    o200k   cl100k
+Direct                    254      254       41       41
+Verbose                   563      563      100      100
+
+=== EXP-005: Instruction duplication ===
+Variant                 Bytes    Chars    o200k   cl100k
+Single copy               254      254       41       41
+Two copies                510      510       82       82
+Three copies              766      766      123      123
+
+=== EXP-006: Agent reports ===
+Variant                 Bytes    Chars    o200k   cl100k
+Key-value text            138      138       30       31
+JSON pretty               176      176       48       48
+JSON compact              155      155       32       32
+
+=== EXP-007: Tool output filtering ===
+Variant                 Bytes    Chars    o200k   cl100k
+Raw log                 15019    15019     5998     5997
+Filtered log              117      117       34       34
+
+=== LIMITATIONS ===
+Synthetic fixtures only.
+No model inference performed by this script.
+No instruction compliance measurement.
+No provider billing measurement.
+No proof of exact GPT-6 tokenization.
