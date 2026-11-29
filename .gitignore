@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local execution artifacts
+/logs/
+/state/
+/cache/
+/backups/
+
+# Temporary files
+*.tmp
