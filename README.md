@@ -58,4 +58,4 @@ behavior, risks and rollback strategy are understood.
 
 ## Current Stage
 
-Stage 00 - Environment Audit
+Stage 01 - Research Foundation
