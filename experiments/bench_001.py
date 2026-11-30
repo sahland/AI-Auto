@@ -28,6 +28,16 @@ CODEX_HOME = HOME / ".codex"
 
 PROFILE = "balanced"
 
+MINIMAL_POLICY = """Respect authorized scope and project invariants.
+Inspect existing implementation before editing.
+Make the smallest sufficient change.
+Avoid unrelated work and duplicated logic.
+Use targeted deterministic verification.
+Do not weaken security controls or permissions.
+Report actual evidence and unresolved limitations.
+Delegate only when necessary and authorized.
+"""
+
 SOURCE = '''def merge_intervals(intervals):
     intervals.sort()
     merged = []
@@ -342,6 +352,7 @@ def main(
     task=TASK,
     checker_code=CHECKER,
     order=("baseline", "treatment"),
+    treatment_context="full",
 ):
     parser = argparse.ArgumentParser()
 
@@ -388,9 +399,12 @@ def main(
     checker = run / "verify.py"
     checker.write_text(checker_code)
 
-    deployment = deploy(treatment, apply=True)
+    if treatment_context == "full":
+        deployment = deploy(treatment, apply=True)
+        assert deployment["status"] == "INSTALLED"
 
-    assert deployment["status"] == "INSTALLED"
+    elif treatment_context != "minimal":
+        raise ValueError("Unknown treatment context")
 
     active_config = original + "\nagents.enabled = true\n"
 
@@ -401,11 +415,16 @@ def main(
         )
 
     policy_text = (
-        ROOT / "core/context/global.AGENTS.md"
-    ).read_text()
+        MINIMAL_POLICY
+        if treatment_context == "minimal"
+        else (
+            ROOT / "core/context/global.AGENTS.md"
+        ).read_text()
+    )
 
     print(f"=== {benchmark_id.upper()} ===", flush=True)
     print("Profile:", PROFILE, flush=True)
+    print("Treatment context:", treatment_context, flush=True)
     print("Order:", " -> ".join(order), flush=True)
     print("Maximum explicit sessions: 2", flush=True)
     print("Automatic retries: 0", flush=True)
