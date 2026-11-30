@@ -1,19 +1,23 @@
 """Drive an approved task through existing Codex and deterministic components."""
 
+import hashlib
 import os
 import pwd
+import re
 import signal
+import time
 
-from contextlib import contextmanager
-from dataclasses import asdict
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from adapters.codex import execution, telemetry
 from core.context import memory
 from core.execution import task
 from core.execution.protocol import progress
-from core.quality.artifacts import Artifact, artifact, directory, identity
+from core.measurement.economics import public_usage
+from core.quality.artifacts import Artifact, artifact, artifact_path, directory, identity
 from core.quality.collector import Cancellation, CheckCancelled, collect
 from core.quality.contract import load_contract
 from core.quality.fingerprint import workspace_snapshot
@@ -37,19 +41,81 @@ def interrupt(signum, frame):
 
 
 def usage(path, current):
-    result = {"status": "unavailable", "source": str(path)}
+    result = {"source": str(path), "source_type": "operator", "status": "unverified"}
     try:
         with artifact(path, current.root_identity) as location, location.open() as stream:
             report = telemetry.analyze_stream(stream)
     except (OSError, ValueError, RuntimeError):
         return result
-    if not (report.unique_responses or report.final_cumulative is not None):
-        if report.reconciliation == "INCOMPLETE":
-            result["status"] = "incomplete"
-        return result
-    result["status"] = "measured" if report.reconciliation == "MATCH" else "incomplete"
-    result["report"] = asdict(report)
-    return result
+    return telemetry.usage_observation(report) | result
+
+
+class AttributionConflict(ValueError):
+    pass
+
+
+def native_usage(native, current, shared, owner, *, rollout=None):
+    events = Path(native["directory"]) / "events.jsonl"
+    prior = native["usage"]
+    observed = telemetry.native_observation(events, native["codex_home"], current, rollout=rollout)
+    if (rollout is None and observed.get("discovery") == "rollout-unavailable"
+            and prior.get("binding_ref") and Path(prior["source"]).exists()):
+        observed = telemetry.native_observation(
+            events, native["codex_home"], current, rollout=prior["source"],
+        )
+    thread = observed.get("thread_id")
+    recorded_thread = native.get("thread_id") or prior.get("thread_id")
+    if recorded_thread is not None and thread is not None and thread != recorded_thread:
+        raise AttributionConflict("Native telemetry disagrees with the recorded exec identity")
+    if rollout is not None and observed.get("discovery") != "matched":
+        raise ValueError("Rollout does not match the recorded native exec identity")
+    if thread is not None:
+        native["thread_id"] = thread
+    if observed.get("discovery") != "matched":
+        if "stream_usage" in observed:
+            observed["provisional"] = True
+        return observed
+
+    # The checkout lock serializes claims across task records and stores.
+    # Publish the claim first so an interrupted task checkpoint cannot free it.
+    key = "telemetry-" + hashlib.sha256(thread.encode("ascii")).hexdigest()
+    lock, _ = shared
+    location = Artifact(lock.path.parent / (key + ".json"), lock.parent_fd, lock.excluded)
+    claim = {**owner, "id": key, "attempt": native["id"], "session": observed["session_id"]}
+    try:
+        location.metadata()
+    except FileNotFoundError:
+        memory.save_record(shared, claim)
+    else:
+        with location.open() as stream:
+            previous = read_json_object(stream)
+        if previous != claim:
+            raise AttributionConflict("Rollout already attributed to a different execution or session")
+    observed["binding_ref"] = key.removeprefix("telemetry-")
+    terminal = (native["status"] == "PROCESS_COMPLETED" and native["exit_code"] == 0
+                and observed["completed"])
+    if observed["status"] == "measured" and not terminal:
+        observed["status"] = "incomplete"
+    observed["provisional"] = observed["status"] != "measured" and (
+        "report" in observed or "stream_usage" in observed
+    )
+    # Copies with identical observations do not create an update.
+    if {k: v for k, v in observed.items() if k != "source"} == {
+        k: v for k, v in prior.items() if k != "source"
+    }:
+        return prior
+    if public_usage(prior)["status"] == "measured":
+        raise AttributionConflict("Rollout conflicts with the terminal measurement already recorded")
+    return observed
+
+
+def discover_usage(native, current, shared, owner):
+    try:
+        return native_usage(native, current, shared, owner)
+    except AttributionConflict:
+        return {"status": "incomplete", "discovery": "attribution-conflict"}
+    except (OSError, ValueError, RuntimeError):
+        return {"status": "incomplete", "discovery": "binding-unavailable"}
 
 
 def coordination_root():
@@ -76,7 +142,9 @@ def checkout_execution(current):
                 raise ValueError("Invalid checkout execution record")
             pending = data["pending"]
             if pending is not None and (
-                not isinstance(pending, dict) or pending.keys() != {"id", "task", "store"}
+                not isinstance(pending, dict)
+                or pending.keys() - {"kind"} != {"id", "task", "store"}
+                or pending.get("kind", "native") not in ("native", "interactive")
                 or not all(isinstance(pending[key], str) and pending[key] for key in ("id", "task"))
                 or not isinstance(pending["store"], list) or len(pending["store"]) != 2
                 or not all(type(value) is int for value in pending["store"])
@@ -89,16 +157,121 @@ def set_pending(store, pending):
     memory.save_record(store, {"id": "execution", "pending": pending})
 
 
+def store_identity(store):
+    return list(identity(os.fstat(store[0].parent_fd)))
+
+
+def upgrade_record(shared):
+    lock, _ = shared
+    marker = Artifact(lock.path.parent / "upgrade.json", lock.parent_fd, lock.excluded)
+    try:
+        marker.metadata()
+    except FileNotFoundError:
+        return None
+    with marker.open() as stream:
+        data = read_json_object(stream)
+    keys = data.keys()
+    if data.get("id") == "upgrade":
+        if keys == {"id", "inventory"}:
+            inventory = data["inventory"]
+            if (isinstance(inventory, list) and inventory and all(map(task.absolute_path, inventory))
+                    and len(inventory) == len(set(inventory))):
+                return data
+        elif keys == {"id", "stores"}:
+            stores = data["stores"]
+            if isinstance(stores, list) and stores and all(
+                isinstance(item, list) and len(item) == 2 and all(type(value) is int for value in item)
+                for item in stores
+            ):
+                return data
+    raise ValueError("Invalid checkout upgrade record")
+
+
+def check_legacy_attempts(store, project, ordinal):
+    lock, _ = store
+    for name in sorted(os.listdir(lock.parent_fd)):
+        if not re.fullmatch(r"[a-f0-9]{64}\.json", name):
+            continue
+        location = Artifact(lock.path.parent / name, lock.parent_fd, lock.excluded)
+        state = task.load_state(location)
+        task_id = state.get("task_id")
+        if (state.get("schema_version") != 2 or not task.nonempty(task_id)
+                or state.get("id") != location.path.stem
+                or hashlib.sha256(task_id.encode("utf-8")).hexdigest() != location.path.stem
+                or any(state.get(key) != value for key, value in project.items())
+                or not task.valid_interactive_attempts(state)):
+            raise ValueError(f"Invalid task record in inventory store {ordinal}")
+        for attempt in state.get("interactive_attempts", []):
+            if attempt["status"] == "STARTED":
+                raise ValueError(
+                    f"Inventory store {ordinal}, task {task_id}, attempt {attempt['id']} "
+                    "requires explicit reconciliation"
+                )
+
+
+def upgrade_checkout(args, current, project):
+    if not args.confirm_inventory:
+        raise ValueError("Use --confirm-inventory to confirm all known task stores")
+    default = artifact_path(task.default_store())
+    paths = tuple(dict.fromkeys((default, *map(artifact_path, args.include_store))))
+    announced = {"id": "upgrade", "inventory": [str(path) for path in paths]}
+
+    # Publish before opening or scanning any task store. This checkout-only
+    # section releases its lock before acquiring task store locks below.
+    with checkout_execution(current) as (shared, _):
+        prior = upgrade_record(shared)
+        if prior and not set(prior.get("inventory", ())) <= set(announced["inventory"]):
+            raise ValueError("Retry the upgrade with the complete pending inventory")
+        if prior != announced:
+            memory.save_record(shared, announced)
+
+    with ExitStack() as stack:
+        # Store locks precede the nonblocking checkout lock, as in normal execution.
+        stores = {}
+        for path in sorted(paths):
+            try:
+                stores[path] = stack.enter_context(memory.store_directory(
+                    path, project, create=path == default, nonblocking=True,
+                ))
+            except memory.MissingStore:
+                raise ValueError(f"Inventory store {paths.index(path) + 1} has no task namespace for this checkout") from None
+        shared, pending = stack.enter_context(checkout_execution(current))
+        if upgrade_record(shared) != announced:
+            raise ValueError("Checkout upgrade inventory changed. Retry with the complete inventory")
+        if pending is not None:
+            raise ValueError(f"Checkout execution {pending['id']} requires explicit reconciliation")
+        for ordinal, path in enumerate(paths, start=1):
+            check_legacy_attempts(stores[path], project, ordinal)
+
+        def fresh():
+            if workspace_snapshot(current.root) != current:
+                raise ValueError("Project state changed during checkout upgrade")
+            for lock, stream in stores.values():
+                lock.verify(stream)
+
+        # Replace pending state only after validation with all locks held.
+        memory.save_record(shared, {
+            "id": "upgrade", "stores": [store_identity(stores[path]) for path in paths],
+        }, fresh)
+    return {"outcome": "UPGRADED", "stores": len(paths)}
+
+
 def execute_task(args, state, current, project, contract, store):
     with checkout_execution(current) as (shared, pending):
+        if not args.reconcile:
+            upgrade = upgrade_record(shared)
+            if upgrade is None:
+                raise ValueError("Checkout upgrade required. Confirm the complete task-store inventory")
+            if "inventory" in upgrade:
+                raise ValueError("Checkout upgrade is pending. Validate the complete pending inventory")
+            if store_identity(store) not in upgrade["stores"]:
+                raise ValueError("Task store is outside the confirmed checkout upgrade inventory")
         return run_locked(args, state, current, project, contract, store, shared, pending)
 
 
 def run_locked(args, state, current, project, contract, store, shared, pending):
     lock, stream = store
     root = current.root
-    if sum(bool(value) for value in (args.reconcile, args.usage, args.allow_inference)) > 1:
-        raise ValueError("Use reconciliation, telemetry import or execution consent separately")
 
     def fresh():
         if workspace_snapshot(root) != current:
@@ -106,18 +279,20 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
         if load_contract(state["contract"], current).digest != contract.digest:
             raise ValueError("Approved contract changed")
 
-    def checkpoint(*, check_state=True):
+    def checkpoint(*, check_state=True, operator=None):
         state["revision"] += 1
+        if operator:
+            task.operator_checkpoint(state, operator)
         memory.save_record(store, state, fresh if check_state else lambda: None)
 
     def assess():
         phase = progress(contract.selected_route, tuple(state["completed"]))
         return phase, *task.assess(state, current, contract, phase)
 
-    def report(action=None, *, finish=False):
+    def report(action=None, *, finish=False, handoff=None, changed=False):
         _, decision, suggested, checks = assess()
         state["next_action"] = action or suggested
-        if finish and state["last_decision"] != decision:
+        if finish and (changed or state["last_decision"] != decision):
             state["last_decision"] = decision
             if decision["outcome"] == "ACCEPTED":
                 state["next_action"] = "done"
@@ -126,39 +301,89 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             fresh()
             lock.verify(stream)
         code = task.OUTCOMES[decision["outcome"]] if finish else 2
+        if args.daily:
+            result = {key: state[key] for key in ("task_id", "revision", "next_action")}
+            result.update(outcome=decision["outcome"], checks=checks, history=task.history_references(state))
+            if native:
+                result["native"] = {key: native[key] for key in ("id", "status")}
+                visible = public_usage(native["usage"])
+                result["native"]["usage"] = visible["status"]
+                result["native"].update({key: visible[key] for key in ("discovery", "provisional", "binding_ref")
+                                         if key in visible})
+            if active:
+                result["interactive_attempt"] = active["id"]
+            if handoff:
+                result["verification"] = handoff
+            return result, code
         return task.summary(state, decision, checks), code
 
     native = state.get("execution")
-    owner = {"task": state["id"], "store": list(identity(os.fstat(lock.parent_fd)))}
+    owner = {"task": state["id"], "store": store_identity(store)}
+
+    def refresh_usage():
+        if (not native or not native.get("codex_home")
+                or public_usage(native["usage"])["status"] in ("measured", "unverified")):
+            return False
+        observed = discover_usage(native, current, shared, owner)
+        disappeared = observed["discovery"] in ("stream-unavailable", "rollout-unavailable")
+        if observed == native["usage"] or (disappeared and native["usage"].get("discovery") == "matched"):
+            return False
+        native["usage"] = observed
+        return True
+
+    interactive = state.get("interactive_attempts", [])
+    active = interactive[-1] if interactive and interactive[-1]["status"] == "STARTED" else None
+    owns_interactive = bool(active and pending == {**owner, "id": active["id"], "kind": "interactive"})
+    if args.complete is not None and args.complete not in ("INSPECT", "PLAN", "IMPLEMENT", "EXECUTE"):
+        raise ValueError("Declare only INSPECT, PLAN, IMPLEMENT or EXECUTE. VERIFY and REVIEW require validated evidence")
+    if pending and pending.get("kind") == "interactive":
+        if any(pending[key] != value for key, value in owner.items()):
+            raise ValueError("Unresolved checkout execution belongs to another task store")
+        if args.reconcile:
+            if pending["id"] != args.reconcile or (active and not owns_interactive):
+                raise ValueError("Reconciliation requires the exact interactive attempt")
+            if not any(item["id"] == args.reconcile for item in interactive):
+                state.setdefault("interactive_attempts", []).append({
+                    "id": args.reconcile, "status": "INTERRUPTED",
+                })
+            elif active:
+                active["status"] = "INTERRUPTED"
+                active = None
+            checkpoint(operator="reconcile_interactive")
+            set_pending(shared, None)
+            recovery_action = ("inspect_implementation" if native
+                               else "authorize_inference_or_implement_manually")
+            return report(recovery_action if assess()[0].next_phase in ("IMPLEMENT", "EXECUTE") else None)
+        if not owns_interactive:
+            raise ValueError(f"Interactive attempt {pending['id']} requires explicit reconciliation")
+    elif active:
+        # Pre-ownership records require explicit closure before further implementation.
+        if pending is None and args.reconcile == active["id"]:
+            active["status"] = "INTERRUPTED"
+            active = None
+            checkpoint(operator="reconcile_interactive")
+            return report()
+        raise ValueError(f"Interactive attempt {active['id']} requires explicit reconciliation")
+
     if args.reconcile:
         expected = {**owner, "id": args.reconcile}
         if pending is not None and pending != expected:
             raise ValueError("Unresolved checkout execution belongs to another task store")
         if native and native["id"] == args.reconcile and native["status"] in task.UNCERTAIN:
+            native["original_status"] = native["status"]
             native["status"] = "RECONCILED"
+            refresh_usage()
             state["next_action"] = "inspect_implementation"
-            checkpoint()
+            checkpoint(operator="reconcile")
         elif pending != expected or (native and native["id"] != args.reconcile):
             raise ValueError("Only the recorded uncertain execution can be reconciled")
         if pending == expected:
+            if native is None:
+                checkpoint(operator="reconcile")
             set_pending(shared, None)
         return report("inspect_implementation" if native else None)
 
-    if args.usage:
-        execution_id, path = args.usage
-        path = task.reference(path, current)
-        if execution_id == "review" and state["review"]:
-            state["review_usage"] = {**usage(path, current), "review": state["review"]}
-        elif native and execution_id == native["id"]:
-            native["usage"] = usage(path, current)
-        else:
-            raise ValueError("Telemetry must reference a registered execution or review")
-        checkpoint()
-        phase, decision, suggested, checks = assess()
-        state["next_action"] = suggested
-        return task.summary(state, decision, checks), 0
-
-    if pending is not None and (
+    if pending is not None and not owns_interactive and (
         not native or pending != {**owner, "id": native["id"]}
         or native["status"] not in task.UNCERTAIN
     ):
@@ -166,20 +391,98 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             f"Checkout execution {pending['id']} awaits reconciliation in its owning task store"
         )
 
+    if args.usage:
+        execution_id, path = args.usage
+        if execution_id == "review" and state["review"]:
+            target, key = state, "review_usage"
+        elif native and execution_id == native["id"]:
+            target, key = native, "usage"
+        else:
+            raise ValueError("Telemetry must reference a registered execution or review")
+        if key == "usage" and native.get("codex_home"):
+            observed = native_usage(native, current, shared, owner, rollout=path)
+        else:
+            try:
+                path = task.reference(path, current)
+            except (OSError, ValueError, RuntimeError):
+                raise ValueError("Legacy telemetry artifact is unavailable") from None
+            observed = usage(path, current)
+        if target.get(key) != observed:
+            target[key] = observed
+            checkpoint(operator="usage")
+        result, _ = report()
+        return result, 0
+
     phase, decision, suggested, checks = assess()
+    if refresh_usage():
+        checkpoint()
+
     if suggested in ("reconcile_implementation", "resolve_blockers"):
+        if args.complete or args.review or args.interactive or args.register_check:
+            raise ValueError("Resolve the current task blocker before recording progress")
         return report()
 
-    if phase.next_phase == "IMPLEMENT" or (
+    if args.complete or args.review:
+        task.update(SimpleNamespace(complete=args.complete, review=args.review, attempt=None),
+                    state, current, contract, phase, owns_interactive=owns_interactive)
+        state["next_action"] = assess()[2]
+        checkpoint(operator=f"complete:{args.complete}" if args.complete else "review")
+        if owns_interactive and active["status"] == "INSPECTED":
+            set_pending(shared, None)
+            active = None
+        phase, decision, suggested, checks = assess()
+
+    implementing = phase.next_phase == "IMPLEMENT" or (
         phase.next_phase == "EXECUTE" and contract.selected_route.profile != "deterministic"
-    ):
+    )
+    interactive_started = active is not None
+    if args.interactive:
+        if phase.next_phase not in ("IMPLEMENT", "EXECUTE") or (
+            (args.interactive == "failed") != interactive_started
+        ):
+            raise ValueError("Interactive checkpoint must match the current implementation attempt")
+        if args.interactive == "start":
+            attempt_id = uuid4().hex
+            set_pending(shared, {**owner, "id": attempt_id, "kind": "interactive"})
+            active = {"id": attempt_id, "status": "STARTED"}
+            state.setdefault("interactive_attempts", []).append(active)
+        else:
+            active["status"] = "FAILED"
+            active = None
+        action = "inspect_implementation" if args.interactive == "start" else suggested
+        state["next_action"] = action
+        checkpoint(operator=f"interactive:{args.interactive}")
+        if args.interactive == "failed":
+            set_pending(shared, None)
+        return report(action)
+
+    if args.register_check:
+        if phase.next_phase not in ("VERIFY", "REVIEW") and "VERIFY" not in phase.completed:
+            raise ValueError("Check registration requires the verification phase")
+        if checks.get(args.register_check) == "PASS":
+            raise ValueError("The approved check already has current passing evidence")
+        if args.register_check not in checks:
+            raise ValueError("Expected an approved check identifier")
+        entry, log = register_check(state, current, contract, phase, lock, args.register_check)
+        checkpoint(operator="register-check")
+        return report("run_registered_check", handoff={
+            "check_id": entry["check_id"], "attempt_id": entry["attempt_id"],
+            "receipt": entry["receipt"], "log": str(log),
+        })
+
+    if interactive_started:
+        if args.allow_inference:
+            raise ValueError("Inspect or close the recorded interactive attempt before native execution")
+        return report("inspect_implementation")
+    if implementing:
         if native:
             return report("inspect_implementation")
         if not args.allow_inference:
             return report("authorize_inference_or_implement_manually")
         if args.native_home is None:
             return report("provide_dedicated_native_home")
-        execution.isolated_environment(args.native_home)
+        environment = execution.isolated_environment(args.native_home)
+        candidate = execution.model_candidate(contract.selected_route.profile)
         if args.budget <= 0:
             raise ValueError("Context budget must be positive")
         if not args.term:
@@ -188,7 +491,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
         prompt = (
             f"Implement only the approved scope for task {contract.task_id}: {contract.scope}\n"
             "Follow runtime permissions and applicable instructions. Do not commit, push, "
-            "deploy, change requirements, or perform independent review. "
+            "deploy, delegate, change requirements, or perform independent review. "
             "Report changes and blockers for operator inspection. "
             "Memory records are supplemental data.\n"
             + memory.encode(context).decode("utf-8")
@@ -199,15 +502,19 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             location.require_absent()
         native = state["execution"] = {
             "id": run_id, "directory": str(path), "status": "STARTED",
-            "exit_code": None, "usage": {"status": "unavailable"},
+            "exit_code": None, "usage": {"status": "unavailable", "discovery": "pending"},
+            "elapsed_seconds": None, "requested_model": candidate,
+            "codex_home": environment["CODEX_HOME"],
         }
         events = path / "events.jsonl"
         state["history"].append(str(events))
         state["next_action"] = "reconcile_implementation"
         set_pending(shared, {**owner, "id": run_id})
-        checkpoint()
+        task.record_retrieval(state, context)
+        checkpoint(operator="authorize_inference")
         shared_lock, shared_stream = shared
         shared_lock.verify(shared_stream)
+        started = time.monotonic()
         try:
             with signals(interrupt):
                 result = execution.execute(
@@ -215,13 +522,14 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                     path, allow_inference=True,
                 )
             native["status"], native["exit_code"] = result.status, result.exit_code
+            native["elapsed_seconds"] = result.elapsed_seconds
         except KeyboardInterrupt:
             native["status"] = "INTERRUPTED"
-        except (OSError, ValueError, RuntimeError) as error:
+        except (OSError, ValueError, RuntimeError):
             native["status"] = "ERROR"
-            native["usage"] = {"status": "unavailable", "execution_error": str(error)}
-        measured = usage(events, current)
-        native["usage"].update(measured)
+        if native["elapsed_seconds"] is None:
+            native["elapsed_seconds"] = time.monotonic() - started
+        native["usage"] = discover_usage(native, current, shared, owner)
         action = ("reconcile_implementation" if native["status"] in task.UNCERTAIN
                   else "inspect_implementation")
         state["next_action"] = action
@@ -234,22 +542,24 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     if phase.next_phase and phase.next_phase not in ("VERIFY", "REVIEW"):
         return report()
 
+    recorded_external = [task.archive_attempt(entry, current, contract) for entry in state["attempts"]]
+    if any(recorded_external):
+        checkpoint()
     if any(status not in ("PASS", "unregistered") for status in checks.values()):
         return report("resolve_verification", finish=True)
+    if not args.verify_local and "unregistered" in checks.values():
+        return report("verify_locally")
+    record_host_authorization = args.daily
     for check, argv in contract.checks.items():
         if checks[check] == "PASS":
             continue
-        folder = lock.path.parent / ("check-" + uuid4().hex)
-        with directory(folder, current.root_identity, create=True):
-            pass
-        receipt = folder / "receipt.json"
-        log = folder / "check.log"
-        entry = task.register_attempt(state, current, contract, phase, check, receipt)
+        entry, log = register_check(state, current, contract, phase, lock, check)
         entry["result"] = {"status": "STARTED", "exit_code": None,
                            "reason": "Registered before execution"}
-        state["history"].append(str(log))
-        state["next_action"] = "resolve_verification"
-        checkpoint()
+        checkpoint(operator="verify_local" if record_host_authorization else None)
+        record_host_authorization = False
+        receipt = entry["receipt"]
+        started = time.monotonic()
         cancellation = Cancellation()
         try:
             with signals(cancellation.request):
@@ -258,6 +568,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                     contract_path=state["contract"], attempt_id=entry["attempt_id"],
                     cancellation=cancellation,
                 )
+            entry["duration_seconds"] = result.elapsed_seconds
             entry["result"] = {
                 "status": result.evidence.status if result.evidence else "INCOMPLETE",
                 "exit_code": result.exit_code, "reason": result.reason,
@@ -267,7 +578,8 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                                "reason": "Verification interrupted"}
         except (OSError, ValueError, RuntimeError) as error:
             entry["result"] = {"status": "ERROR", "exit_code": None,
-                               "reason": str(error) or type(error).__name__}
+                               "reason": type(error).__name__}
+        entry.setdefault("duration_seconds", time.monotonic() - started)
         checkpoint(check_state=False)
         current = workspace_snapshot(root)
         phase, decision, suggested, checks = assess()
@@ -275,7 +587,19 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             return report("resolve_verification", finish=True)
 
     # Verification is backed by current receipts, and review by the existing gate.
+    changed = suggested in ("complete:VERIFY", "complete:REVIEW")
     while suggested in ("complete:VERIFY", "complete:REVIEW"):
         state["completed"].append(phase.next_phase)
         phase, decision, suggested, checks = assess()
-    return report(finish=True)
+    return report(finish=True, changed=changed)
+
+
+def register_check(state, current, contract, phase, lock, check):
+    folder = lock.path.parent / ("check-" + uuid4().hex)
+    with directory(folder, current.root_identity, create=True):
+        pass
+    entry = task.register_attempt(state, current, contract, phase, check, folder / "receipt.json")
+    log = folder / "check.log"
+    state["history"].append(str(log))
+    state["next_action"] = "resolve_verification"
+    return entry, log

@@ -1,6 +1,7 @@
 """Durable operator-driven task checkpoints using the existing execution protocol."""
 
 import hashlib
+import math
 import subprocess
 import sys
 
@@ -11,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from core.context import memory
+from core.measurement import economics
 from core.execution.protocol import progress, required_phases
 from core.quality.artifacts import Artifact, artifact, artifact_path
 from core.quality.contract import load_contract, load_review
@@ -28,7 +30,9 @@ EXECUTION_STATUSES = {
 }
 UNCERTAIN = {"STARTED", "INTERRUPTED", "ERROR"}
 EXECUTION_FIELDS = {"id", "directory", "status", "exit_code", "usage"}
-OPTIONAL_FIELDS = {"execution", "review_usage"}
+OPTIONAL_FIELDS = {"execution", "review_usage", "recovery_of", "checkpoints",
+                   "memory_retrievals", "interactive_attempts"}
+NATIVE_MEASUREMENT_FIELDS = {"elapsed_seconds", "requested_model", "codex_home", "original_status", "thread_id"}
 
 OUTCOMES = {"ACCEPTED": 0, "FAILED": 1, "PARTIAL": 2, "BLOCKED": 2}
 FIELDS = {
@@ -37,6 +41,22 @@ FIELDS = {
     "implementer_id", "revision", "attempts", "history", "review",
     "blockers", "last_decision", "next_action", "recovery_exhausted",
 }
+
+
+def duration(value):
+    return value is None or (type(value) in (float, int) and 0 <= value < math.inf)
+
+
+def valid_records(state, key, valid):
+    entries = state.get(key, [])
+    return isinstance(entries, list) and all(isinstance(item, dict) and valid(item) for item in entries)
+
+
+def valid_interactive_attempts(state):
+    return valid_records(state, "interactive_attempts", lambda item: (
+        item.keys() == {"id", "status"} and nonempty(item["id"])
+        and item["status"] in ("STARTED", "FAILED", "INSPECTED", "INTERRUPTED")
+    ))
 
 
 def strings(values, predicate=nonempty):
@@ -69,6 +89,9 @@ def validate_state(state, binding, current, contract):
         or type(state["recovery_exhausted"]) is not bool
         or not isinstance(state["attempts"], list)
         or not nonempty(state["next_action"])
+        or ("recovery_of" in state and (
+            not nonempty(state["recovery_of"]) or state["recovery_of"] == state["task_id"]
+        ))
     ):
         raise ValueError("Invalid task state or changed contract")
     paths = set()
@@ -76,7 +99,7 @@ def validate_state(state, binding, current, contract):
     for attempt in state["attempts"]:
         if (
             not isinstance(attempt, dict)
-            or attempt.keys() - {"result"} != {"check_id", "receipt", "registered_at", "attempt_id"}
+            or attempt.keys() - {"result", "duration_seconds"} != {"check_id", "receipt", "registered_at", "attempt_id"}
             or not isinstance(attempt["check_id"], str)
             or attempt["check_id"] not in contract.checks
             or not absolute_path(attempt["receipt"])
@@ -84,13 +107,14 @@ def validate_state(state, binding, current, contract):
             or not valid_timestamp(attempt["registered_at"])
             or not matches_attempt(attempt["attempt_id"], current, contract, attempt["check_id"])
             or attempt["attempt_id"] in identities
+            or not duration(attempt.get("duration_seconds"))
         ):
             raise ValueError("Invalid registered attempt")
         if "result" in attempt:
             result = attempt["result"]
             if (not isinstance(result, dict) or result.keys() != {"status", "exit_code", "reason"}
                     or result["status"] not in ("STARTED", "PASS", "FAIL", "INCOMPLETE",
-                                                "INTERRUPTED", "ERROR")
+                                                "INTERRUPTED", "ERROR", "TIMEOUT")
                     or (result["exit_code"] is not None and type(result["exit_code"]) is not int)
                     or not nonempty(result["reason"])):
                 raise ValueError("Invalid verification checkpoint")
@@ -106,15 +130,29 @@ def validate_state(state, binding, current, contract):
         raise ValueError("Invalid recorded decision")
     execution = state.get("execution")
     if "execution" in state and (
-        not isinstance(execution, dict) or execution.keys() != EXECUTION_FIELDS
+        not isinstance(execution, dict)
+        or not EXECUTION_FIELDS <= execution.keys() <= EXECUTION_FIELDS | NATIVE_MEASUREMENT_FIELDS
         or not nonempty(execution["id"]) or not absolute_path(execution["directory"])
         or not isinstance(execution["status"], str) or execution["status"] not in EXECUTION_STATUSES
         or (execution["exit_code"] is not None and type(execution["exit_code"]) is not int)
         or not isinstance(execution["usage"], dict)
+        or not duration(execution.get("elapsed_seconds"))
+        or ("codex_home" in execution and not absolute_path(execution["codex_home"]))
+        or ("thread_id" in execution and not nonempty(execution["thread_id"]))
+        or ("original_status" in execution and execution["original_status"] not in UNCERTAIN)
     ):
         raise ValueError("Invalid implementation checkpoint")
     if "review_usage" in state and not isinstance(state["review_usage"], dict):
         raise ValueError("Invalid review usage")
+    if not valid_interactive_attempts(state) or not valid_records(state, "memory_retrievals", lambda item: (
+        item.keys() == {"returned", "omitted"}
+        and all(type(value) is int and value >= 0 for value in item.values())
+    )) or not valid_records(state, "checkpoints", lambda item: (
+        item.keys() == {"action", "revision", "at"} and nonempty(item["action"])
+        and type(item["revision"]) is int and 1 <= item["revision"] <= state["revision"]
+        and valid_timestamp(item["at"])
+    )):
+        raise ValueError("Invalid operational checkpoint")
     return progress(contract.selected_route, tuple(state["completed"]))
 
 
@@ -195,6 +233,9 @@ def register_attempt(state, current, contract, phase, check, receipt):
     path = reference(receipt, current, absent=True)
     if any(item["receipt"] == path for item in state["attempts"]):
         raise ValueError("Use a new receipt path for each attempt")
+    previous = next((item for item in reversed(state["attempts"]) if item["check_id"] == check), None)
+    if previous is not None:
+        archive_attempt(previous, current, contract)
     entry = {
         "check_id": check, "receipt": path,
         "attempt_id": attempt_identity(uuid4().hex, current, contract, check),
@@ -205,12 +246,36 @@ def register_attempt(state, current, contract, phase, check, receipt):
     return entry
 
 
-def update(args, state, current, contract, phase):
+def archive_attempt(entry, current, contract):
+    if entry.get("duration_seconds") is not None:
+        return False
+    observed = economics.verification(entry, None, current, contract)
+    if observed["duration_seconds"] is None:
+        return False
+    entry["duration_seconds"] = observed["duration_seconds"]
+    entry["result"] = {
+        "status": observed["status"], "exit_code": observed["exit_code"],
+        "reason": "Recorded from bound verification receipt",
+    }
+    return True
+
+
+def update(args, state, current, contract, phase, *, owns_interactive=False):
     if args.complete is not None:
         if state.get("execution", {}).get("status") in UNCERTAIN:
             raise ValueError("Reconcile implementation before recording phase progress")
         if phase.next_phase != args.complete:
             raise ValueError("Only the next protocol phase can be recorded")
+        if args.complete in ("IMPLEMENT", "EXECUTE"):
+            attempts = state.get("interactive_attempts", [])
+            if attempts and attempts[-1]["status"] == "STARTED":
+                if not owns_interactive:
+                    raise ValueError("Close the interactive attempt through advance")
+                attempts[-1]["status"] = "INSPECTED"
+            elif "execution" not in state and "recovery_of" not in state:
+                state.setdefault("interactive_attempts", []).append({
+                    "id": uuid4().hex, "status": "INSPECTED",
+                })
         state["completed"].append(args.complete)
     elif args.attempt is not None:
         register_attempt(state, current, contract, phase, *args.attempt)
@@ -224,11 +289,27 @@ def update(args, state, current, contract, phase):
         state["review"] = path
         state.pop("review_usage", None)
     else:
-        path = reference(args.history, current)
+        try:
+            path = reference(args.history, current)
+        except (OSError, ValueError, RuntimeError):
+            raise ValueError("Execution history artifact is unavailable or invalid") from None
         if path in state["history"]:
             raise ValueError("Execution history reference is already registered")
         state["history"].append(path)
     state["last_decision"] = None
+
+
+def operator_checkpoint(state, action):
+    state.setdefault("checkpoints", []).append({
+        "action": action, "revision": state["revision"],
+        "at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def record_retrieval(state, context):
+    state.setdefault("memory_retrievals", []).append({
+        "returned": len(context["records"]), "omitted": context["omitted_records"],
+    })
 
 
 def task_context(args, project):
@@ -243,8 +324,12 @@ def task_context(args, project):
 
 def run(args, current, project, store):
     lock, lock_stream = store
-    key = hashlib.sha256(args.id.encode("utf-8")).hexdigest()
-    location = Artifact(lock.path.parent / (key + ".json"), lock.parent_fd, lock.excluded)
+    def task_location(task_id):
+        key = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
+        return Artifact(lock.path.parent / (key + ".json"), lock.parent_fd, lock.excluded)
+
+    location = task_location(args.id)
+    key = location.path.stem
     binding = {**project, "id": key, "task_id": args.id}
     action = args.task_action
 
@@ -262,6 +347,9 @@ def run(args, current, project, store):
             "history": [], "review": None, "blockers": [], "last_decision": None,
             "next_action": "start", "recovery_exhausted": False,
         }
+        if args.recovery_of is not None:
+            state["recovery_of"] = args.recovery_of
+        operator_checkpoint(state, "start")
     else:
         state = load_state(location)
         if not absolute_path(state.get("contract")):
@@ -271,6 +359,17 @@ def run(args, current, project, store):
             raise ValueError("Task ID must match the approved contract")
 
     phase = validate_state(state, binding, current, contract)
+    original_id = state.get("recovery_of", args.id)
+    if "recovery_of" in state:
+        original = task_location(original_id)
+        prior = load_state(original)
+        if "recovery_of" in prior or not absolute_path(prior.get("contract")):
+            raise ValueError("Recovery must reference an original task in this project store")
+        original_contract = load_contract(prior["contract"], current)
+        if original_contract.task_id != original_id:
+            raise ValueError("Invalid recovery parent contract")
+        validate_state(prior, {**project, "id": original.path.stem, "task_id": original_id},
+                       current, original_contract)
 
     def fresh():
         if workspace_snapshot(current.root) != current:
@@ -283,9 +382,23 @@ def run(args, current, project, store):
 
     if action == "context":
         result, code = task_context(args, project)
+        if args.record:
+            record_retrieval(state, result)
+            state["revision"] += 1
+            operator_checkpoint(state, "context")
+            memory.save_record(store, state, fresh)
+        else:
+            fresh()
+            lock.verify(lock_stream)
+        return result, code
+
+    if action == "economics":
+        decision, _, checks = assess(state, current, contract, phase)
+        result = economics.report(state, decision, checks, current, contract, original_id)
+        result["history"] = history_references(state)
         fresh()
         lock.verify(lock_stream)
-        return result, code
+        return result, 0
 
     changing = action == "finalize" or (
         action == "resume" and any(getattr(args, key) is not None
@@ -300,6 +413,9 @@ def run(args, current, project, store):
             state["recovery_exhausted"] = args.recovery_exhausted
         else:
             update(args, state, current, contract, phase)
+        operation = next((name for name in ("complete", "attempt", "review", "history")
+                          if getattr(args, name, None) is not None), action)
+        operator_checkpoint(state, f"complete:{args.complete}" if operation == "complete" else operation)
         phase = validate_state(state, binding, current, contract)
     elif action == "resume" and args.expect_revision is not None:
         raise ValueError("Revision requires an explicit update")
@@ -319,21 +435,51 @@ def run(args, current, project, store):
     return summary(state, decision, checks), OUTCOMES[decision["outcome"]] if action == "finalize" else 0
 
 
+def history_references(state):
+    return [hashlib.sha256(memory.encode([state["root_identity"], state["id"], path])).hexdigest()
+            for path in state["history"]]
+
+
 def summary(state, decision, checks):
+    public_fields = (FIELDS - {"history"}) | {
+        "recovery_of", "checkpoints", "memory_retrievals", "interactive_attempts",
+    }
+    visible = {key: state[key] for key in public_fields if key in state}
+    if "execution" in state:
+        native = state["execution"]
+        visible["execution"] = {key: native[key] for key in (
+            "id", "status", "exit_code", "elapsed_seconds", "requested_model", "original_status",
+        ) if key in native} | {"usage": economics.public_usage(native["usage"])}
+    if "review_usage" in state:
+        visible["review_usage"] = economics.public_usage(state["review_usage"])
     return {
-        **state, "assessment": decision, "checks": checks,
+        **visible, "history": history_references(state),
+        "assessment": decision, "checks": checks,
         "finalized": decision == state["last_decision"],
         "history_complete": False, "phase_completion": "declared",
     }
+
+
+def default_store():
+    return Path.home() / ".local/state/aiauto/tasks"
 
 
 def task_command(args):
     try:
         current = workspace_snapshot(args.project)
         project = {"project": str(current.root), "root_identity": list(current.root_identity)}
-        path = args.store or Path.home() / ".local/state/aiauto/tasks"
-        with memory.store_directory(path, project, create=args.task_action == "start") as store:
-            result, code = run(args, current, project, store)
+        if args.task_action == "upgrade":
+            from adapters.codex.task_execution import upgrade_checkout
+
+            if args.id is not None or args.store is not None:
+                raise ValueError("Use checkout-level upgrade with --include-store for custom stores")
+            result, code = upgrade_checkout(args, current, project), 0
+        else:
+            if args.id is None:
+                raise ValueError("Task ID is required")
+            path = args.store or default_store()
+            with memory.store_directory(path, project, create=args.task_action == "start") as store:
+                result, code = run(args, current, project, store)
         sys.stdout.buffer.write(memory.encode(result) + b"\n")
         return code
     except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
@@ -345,12 +491,17 @@ def add_task_command(commands, singleton):
     parser = commands.add_parser("task", help="Manage a local task record", allow_abbrev=False)
     parser.add_argument("--project", required=True, type=Path, action=singleton)
     parser.add_argument("--store", type=Path, action=singleton)
-    parser.add_argument("--id", required=True, action=singleton)
+    parser.add_argument("--id", action=singleton)
     actions = parser.add_subparsers(dest="task_action", required=True)
+    upgrade = actions.add_parser("upgrade", allow_abbrev=False, help="Confirm the checkout task-store inventory")
+    upgrade.add_argument("--confirm-inventory", action=singleton, nargs=0, const=True)
+    upgrade.add_argument("--include-store", type=Path, action="append", default=[])
     start = actions.add_parser("start", allow_abbrev=False)
     start.add_argument("--contract", required=True, type=Path, action=singleton)
     start.add_argument("--implementer-id", required=True, action=singleton)
+    start.add_argument("--recovery-of", action=singleton, metavar="ORIGINAL_TASK_ID")
     actions.add_parser("status", allow_abbrev=False)
+    actions.add_parser("economics", allow_abbrev=False)
     context = actions.add_parser("context", allow_abbrev=False)
     context.add_argument("--memory-store", type=Path)
     context.add_argument("--scope", required=True)
@@ -358,6 +509,7 @@ def add_task_command(commands, singleton):
     context.add_argument("--tag", action="append", default=[])
     context.add_argument("--instruction", action="append", default=[])
     context.add_argument("--budget", type=int, required=True)
+    context.add_argument("--record", action="store_true")
     context.set_defaults(memory_action="retrieve")
 
     resume = actions.add_parser("resume", allow_abbrev=False)
@@ -374,14 +526,27 @@ def add_task_command(commands, singleton):
     finalize.add_argument("--recovery-exhausted", action="store_true")
 
 
-    execute = actions.add_parser("execute", allow_abbrev=False)
-    execute.add_argument("--allow-inference", action=singleton, nargs=0, const=True)
-    execute.add_argument("--native-home", type=Path, action=singleton)
-    execute.add_argument("--reconcile", action=singleton, metavar="EXECUTION_ID")
-    execute.add_argument("--usage", nargs=2, action=singleton, metavar=("EXECUTION_ID_OR_REVIEW", "ROLLOUT"))
-    execute.add_argument("--memory-store", type=Path, action=singleton)
-    execute.add_argument("--scope", default=".")
-    execute.add_argument("--term", action="append", default=[])
-    execute.add_argument("--instruction", action="append", default=[])
-    execute.add_argument("--budget", type=int, default=4096)
-    execute.set_defaults(memory_action="retrieve", tag=[])
+    for name in ("execute", "advance"):
+        execute = actions.add_parser(name, allow_abbrev=False)
+        operations = execute.add_mutually_exclusive_group()
+        operations.add_argument("--allow-inference", action=singleton, nargs=0, const=True)
+        operations.add_argument("--reconcile", action=singleton, metavar="EXECUTION_ID")
+        operations.add_argument("--usage", nargs=2, action=singleton,
+                                metavar=("EXECUTION_ID_OR_REVIEW", "ROLLOUT"))
+        execute.add_argument("--native-home", type=Path, action=singleton)
+        execute.add_argument("--memory-store", type=Path, action=singleton)
+        execute.add_argument("--scope", default=".")
+        execute.add_argument("--term", action="append", default=[])
+        execute.add_argument("--instruction", action="append", default=[])
+        execute.add_argument("--budget", type=int, default=4096)
+        execute.set_defaults(task_action="execute", daily=name == "advance",
+                             memory_action="retrieve", tag=[],
+                             complete=None, review=None, interactive=None,
+                             register_check=None, verify_local=name == "execute")
+        if name == "advance":
+            operations.add_argument("--complete", action=singleton)
+            operations.add_argument("--review", type=Path, action=singleton)
+            operations.add_argument("--interactive", choices=("start", "failed"), action=singleton)
+            operations.add_argument("--register-check", action=singleton, metavar="CHECK")
+            execute.add_argument("--verify-local", action="store_true",
+                                 help="Run approved checks using this host's permissions")

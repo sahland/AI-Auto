@@ -1,10 +1,13 @@
 import json
+import tempfile
 import unittest
 
 from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
 
 from core.measurement.usage import Usage
-from adapters.codex.telemetry import analyze
+from adapters.codex.telemetry import analyze, native_observation
 
 
 SAMPLE = Usage(
@@ -196,6 +199,48 @@ class TelemetryTests(unittest.TestCase):
 
         self.assertEqual(report.malformed_records, 1)
         self.assertEqual(report.reconciliation, "INCOMPLETE")
+
+
+class NativeObservationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.current = SimpleNamespace(root=base / "checkout", root_identity=(-1, -1))
+        self.home = base / ".codex"
+        sessions = self.home / "sessions"
+        sessions.mkdir(parents=True)
+        self.thread = "00000000-0000-4000-8000-000000000001"
+        self.events = base / "events.jsonl"
+        self.events.write_text(json.dumps({"type": "thread.started", "thread_id": self.thread}) + "\n")
+        self.rollout = sessions / f"rollout-2026-01-01T00-00-00-{self.thread}.jsonl"
+
+    def write_rollout(self, *rows, cwd=None):
+        metadata = {"type": "session_meta", "payload": {
+            "id": self.thread, "cwd": str(cwd or self.current.root),
+        }}
+        self.rollout.write_text("\n".join((json.dumps(metadata), *rows)) + "\n")
+
+    def test_native_usage_requires_exact_metadata_and_response_identity(self):
+        self.write_rollout(snapshot(), cwd="/different/project")
+        invalid = native_observation(self.events, self.home, self.current)
+        self.assertEqual(invalid, {"status": "incomplete", "discovery": "rollout-invalid"})
+        self.write_rollout(response(session=self.thread, thread="foreign"), snapshot())
+        self.assertEqual(native_observation(self.events, self.home, self.current), invalid)
+
+    def test_native_missing_usage_and_single_source_remain_distinct(self):
+        with self.events.open("a") as stream:
+            stream.write(json.dumps({"type": "turn.completed", "usage": asdict(Usage())}) + "\n")
+        self.write_rollout()
+        missing = native_observation(self.events, self.home, self.current)
+        self.assertEqual(missing["status"], "unavailable")
+        self.assertNotIn("stream_usage", missing)
+        self.assertNotIn("report", missing)
+        self.write_rollout(snapshot())
+        observed = native_observation(self.events, self.home, self.current)
+        self.assertEqual(observed["status"], "incomplete")
+        self.assertIsNone(observed["report"]["response_usage"])
+        self.assertEqual(observed["report"]["final_cumulative"], asdict(SAMPLE))
 
 
 if __name__ == "__main__":

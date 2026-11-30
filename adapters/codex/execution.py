@@ -30,7 +30,7 @@ class NativeResult:
     final_message_path: Path
 
 
-def build_command(binary, project, profile, output):
+def model_candidate(profile):
     registry = tomllib.loads(
         REGISTRY.read_text(encoding="utf-8")
     )
@@ -40,6 +40,11 @@ def build_command(binary, project, profile, output):
     if not candidate or not candidate["uses_model"]:
         raise ValueError("Expected a model-backed profile")
 
+    return {key: candidate[key] for key in ("model", "reasoning_effort")}
+
+
+def build_command(binary, project, profile, output):
+    candidate = model_candidate(profile)
     sandbox = (
         "read-only"
         if profile == "independent_review"

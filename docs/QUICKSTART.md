@@ -157,9 +157,9 @@ running the recorded check or interpreting log text.
 
 ## Recommended model policy
 
-- Mechanical: no model.
-- Bounded implementation: Terra Low candidate.
-- General implementation: Sol Low.
+- Deterministic work uses no model.
+- Model-backed mechanical work uses Terra Low.
+- Bounded implementation uses Sol Low.
 - Complex implementation: Sol Medium.
 - Critical changes: Sol High plus independent review.
 - Escalation: explicit authorization.
@@ -180,15 +180,14 @@ These are provisional profiles, not universal guarantees.
 
 Use telemetry as evidence, not a billing estimate.
 
-## Operating limitations
+## Operational evidence
 
-- No automatic production deployment.
-- No automatic retries or escalation.
-- No global configuration installation.
-- No comprehensive worker isolation guarantee.
-- No proven universal token savings.
-- No fully integrated general-purpose execution controller.
-- FullBuy pilot deferred.
+Three FullBuy pilots completed with one native implementation session each
+and zero implementation rework. Pilot 01 was accepted through verification
+recovery. Pilots 02 and 03 were accepted in their original workflows. Pilot 03
+retrieved approved project memory. These pilots establish feasibility.
+Worker isolation beyond the configured runtime and comparisons of token
+savings remain outside the pilot evidence.
 
 ## Verified project memory
 
@@ -266,7 +265,210 @@ The file is synced before rename, and the directory entry has no crash-durabilit
 guarantee. Memory is contextual data subordinate to runtime permissions,
 developer authorization, applicable instructions, and approved task requirements.
 
-## Durable task lifecycle
+## Daily workflow for an approved task
+
+Run AI-Auto from its checkout. Keep the approved contract outside the target
+project and use the exact task ID from the contract. The task and verified
+memory stores default to `~/.local/state/aiauto/tasks` and
+`~/.local/state/aiauto/memory`, namespaced by project checkout identity. For
+an existing task, skip `start` and run `advance` to see the next action.
+
+```sh
+cd /absolute/path/to/AI-Auto
+project=/absolute/canonical/project
+contract=/absolute/path/to/approved-contract.json
+task_id=project-unit-verification
+task() { python3 -m aiauto task --project "$project" --id "$task_id" "$@"; }
+
+task start --contract "$contract" --implementer-id worker
+```
+
+Record only phases required by the approved route, in order. Ordinary bounded
+tasks use `IMPLEMENT`. Direct tasks use `EXECUTE` and have no `INSPECT`
+checkpoint. Each `advance` locks the existing task record and increments its
+revision when a change is saved. The output shows `next_action`, current
+check status, and the gate outcome. Exit 2 can mean an operator checkpoint is
+pending or progress is blocked. Stop advancing when `next_action` is `done`.
+Use `task status` for current evidence or `task economics` for measurement.
+Daily `--complete` records applicable operator phases. Validated receipts
+and the gate advance `VERIFY` and `REVIEW`.
+
+### One-time checkout upgrade
+
+Before the first `advance` or legacy `execute` with this version, confirm
+the complete known inventory of task stores for the checkout. The default
+store is always included. Repeat `--include-store` for every custom store
+used with this checkout. Omit those flags when only the default store is in
+use.
+
+```sh
+python3 -m aiauto task --project "$project" upgrade --confirm-inventory \
+  --include-store /absolute/path/to/custom-task-store
+```
+
+The command first publishes the confirmed inventory as pending, replacing
+any previous ready authorization. It then checks each listed store for
+unresolved interactive attempts. Inventory store 1 is the default, followed
+by custom stores in argument order. While the upgrade is pending, ordinary
+`advance` and legacy `execute` are blocked across the checkout, including
+stores that were previously ready.
+
+If the upgrade reports an attempt, confirm that the interactive session and
+any implementation processes have stopped. Then reconcile the reported
+attempt from its owning task and store. Explicit reconciliation is available
+while the upgrade is pending. Omit `--store` for the default store.
+
+```sh
+python3 -m aiauto task --project "$project" --store /absolute/path/to/owning-store \
+  --id TASK_ID advance --reconcile ATTEMPT_ID
+```
+
+Once the pending inventory is published, a failed scan or an interruption
+before ready publication leaves it pending. After resolving the blocker,
+retry with every store in the pending inventory. A reduced inventory is
+rejected. Only successful validation of the complete inventory publishes a
+new ready record and re-enables ordinary execution. Enrolled stores reuse
+that record until the next upgrade. To add a custom store, ensure it has a
+task record and confirm the full inventory again.
+The scan covers only the default and supplied stores. Operators are
+responsible for identifying older custom stores. Older binaries, external
+agents, and standalone verification commands are outside this coordination
+boundary.
+
+After upgrading, record the operator phases required by the approved route:
+
+```sh
+# After inspecting the project and requirements
+task advance --complete INSPECT
+# For COMPLEX or CRITICAL routes, record the plan after preparing it.
+# task advance --complete PLAN
+```
+
+### Native implementation
+
+```sh
+task advance --allow-inference --native-home /absolute/path/to/dedicated-home \
+  --scope . --term API --budget 4096
+# Inspect the actual implementation in the target checkout.
+task advance --complete IMPLEMENT
+# Run from a host terminal with the tools and permissions required by the contract.
+task advance --verify-local
+```
+
+Use a dedicated home with its own configured and authorized `.codex`. Native
+consent applies to that invocation. The controller retrieves bounded project
+memory and instructions, records one native attempt, and stops for inspection.
+If it reports `reconcile_implementation`, inspect the checkout and ensure the
+process has stopped before running `task advance --reconcile EXECUTION_ID`.
+The original uncertain status is retained. A fresh native run requires a
+separate approved task record.
+
+### Implementation in an existing Codex session
+
+```sh
+task context --record --scope . --term API --budget 4096
+task advance --interactive start
+# Implement within the approved scope in the current session, then inspect the changes.
+task advance --complete IMPLEMENT
+# Run this line from the local host terminal.
+task advance --verify-local
+```
+
+Wait for `inspect_implementation` and the opaque `interactive_attempt` ID
+before starting work in the existing session. The reservation spans CLI
+invocations and blocks other participating executions in that checkout,
+including executions using another task store. After interactive work stops,
+the owner records inspection with `--complete IMPLEMENT` (or `EXECUTE` for
+a direct route), or closes a failed attempt with `--interactive failed`.
+
+If publication was interrupted, first confirm that the interactive session
+and any implementation processes have stopped. Then run
+`task advance --reconcile ATTEMPT_ID` from the owning task and store. Use the
+attempt ID from the blocker or the task record. The checkout upgrade checks the confirmed inventory for open records created
+before reservations were introduced.
+
+A critical task stops at `obtain_independent_review`. Bring the bound review
+from a distinct reviewer and run `task advance --review /absolute/path/to/review.json`.
+
+Daily `advance` runs approved checks only with explicit `--verify-local`
+authorization. Run that command from a trusted host terminal with the tools
+and permissions required by the contract. A sandboxed session can stop at
+`verify_locally` and leave execution to the host. If the sandbox cannot access
+the task store, run the task commands from the host too. For a registered handoff through the streaming bridge, use the
+`verification` values printed by the first command:
+
+```sh
+task advance --register-check unit-tests
+# On the host, set attempt_id, receipt, and log to the returned values.
+python3 -m aiauto_local --project "$project" --contract "$contract" \
+  --check-id unit-tests --attempt-id "$attempt_id" --receipt "$receipt" --log "$log" \
+  -- /absolute/path/to/python3 -m unittest discover -s tests -q
+task advance
+```
+
+Use the contract's exact check ID and argument vector. Current passing receipts
+are reused. A failed, incomplete, or stale attempt blocks advancement. After
+resolving the cause, explicitly register a fresh attempt and use the bridge.
+Before replacement, the controller archives any available bound result on the
+previous attempt. Acceptance still uses the latest attempt's current receipt.
+For a separately approved recovery contract with a distinct ID, link it to the
+original when starting it. Use the same project and task store.
+
+```sh
+original_task_id=$task_id
+task_id=project-unit-verification-recovery
+task start --contract /absolute/path/to/approved-recovery-contract.json \
+  --implementer-id worker --recovery-of "$original_task_id"
+task economics
+```
+
+### Measurement and limits
+
+`task economics` reports the live gate outcome, recorded decision, route,
+implementation and verification attempts, timings, requested and observed
+model metadata, token and cache counters, memory retrieval counts, and
+operator checkpoints. Recovery contracts share a logical task ID with the
+original task. Each contract reports its own attempts, identified by their
+durable IDs. Recovery contracts keep their own gate decisions and receipt
+bindings. Keep the original task record and its approved contract available
+in the same store for lineage validation. A recovery contract that inspects existing work leaves the
+implementation attempt with the original contract. For new interactive work
+under a recovery contract, record `--interactive start` explicitly. Moving
+or recreating a checkout can change its task identity.
+
+Native telemetry discovers the rollout in the dedicated home's `sessions`
+directory by streamed thread ID, then checks the exact session metadata and
+checkout. Ambiguous matches are excluded. The existing reconciler deduplicates
+response records and repeated cumulative observations. Measured native usage
+requires reconciled counters, a successful recorded process exit, and a
+streamed turn-completion event. Interrupted or partial observations remain
+provisional and can be refreshed by `advance` without inference. One checkout
+can attribute a rollout to only one execution attempt across its task stores.
+CLI output uses stable opaque references for all task history entries,
+including operator-supplied paths with arbitrary filenames. Session IDs,
+thread IDs, rollout paths, and raw history paths stay in private task state.
+Existing evidence files retain their contents and locations. Missing counters
+appear as `null`. Automatic discovery
+covers the supported exec JSONL and standard rollout layout.
+Interactive model usage and duration are unknown, and earlier unrecorded
+operator actions are outside the recorded history. Billing, quota, savings,
+and effects of memory on token usage are outside measurement scope.
+[Codex exec events](https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs),
+[Codex rollout metadata](https://github.com/openai/codex/blob/main/codex-rs/rollout/src/recorder.rs).
+
+Checkpoints and evidence use the existing trusted local store and receipt
+guarantees below. Run host checks in a quiescent checkout, including when
+using the standalone bridge. Retries, escalation, delegation, commits,
+pushes, and deployment require separate operator action.
+
+Run the self-contained smoke test with a disposable project and local fixture
+check:
+
+```sh
+python3 -m unittest discover -s tests -p test_task.py -k test_daily_workflow_smoke -v
+```
+
+## Low-level task lifecycle
 
 Use a developer-approved acceptance contract whose `task_id` matches `--id`.
 Task records default to `~/.local/state/aiauto/tasks`. A custom `--store` must
@@ -293,10 +495,8 @@ python3 -m aiauto_check --project "$project" --contract "$contract" \
   --log "$artifacts/tests.log" --receipt "$artifacts/tests.json" \
   -- "$approved_python" -m unittest discover -s tests -q
 
-task resume
 task resume --expect-revision 4 --complete VERIFY
 task finalize --expect-revision 5
-task status
 ```
 
 Record phases only after the work is done. Phase completion is a declaration.
@@ -322,10 +522,13 @@ For critical work, obtain a bound independent review and register it with
 `resume --review FILE --expect-revision N`. The gate still requires the
 critical phase sequence. Use `resume --history FILE --expect-revision N` to
 link external execution records such as native events or telemetry. These
-references are operator-supplied history. They do not satisfy checks or show
-that the history is complete. Run native execution and telemetry analysis
-separately when authorized. Task commands never start model inference, run
-verification commands, or expand permissions.
+references are operator-supplied history. Public task output returns opaque
+references while the private task record retains the original path. The gate uses current bound
+receipts and review evidence. The low-level record commands `start`,
+`context`, `resume`, `status`, and `finalize` perform lifecycle and record
+operations. Use the separate collector to run approved checks in this
+workflow. The `execute` and `advance` commands have their own execution
+behavior described here.
 
 `finalize` evaluates the existing gate and records its decision for the current
 state. The `assessment` is the live gate result. `last_decision` is historical
@@ -341,9 +544,10 @@ directory-entry crash durability. Context uses Verified Project Memory with
 an explicit byte budget and applies its instruction inventory rules. Memory
 remains subordinate to authority and the approved contract.
 
-### Execute an approved task
+### Legacy execution
 
-Run this from the AI-Auto checkout. The task must already exist. Record
+Run this from the AI-Auto checkout after confirming the checkout upgrade.
+The task must already exist. Record
 operator-owned phases such as `INSPECT` and `PLAN` before invoking the
 implementation phase. Use the revision returned by the preceding command.
 
@@ -357,7 +561,7 @@ task execute --allow-inference --native-home /path/to/dedicated-home \
 # Inspect the implementation and record its phase before continuing.
 task resume --expect-revision N --complete IMPLEMENT
 
-# Run newly required checks and record the Quality Gate decision.
+# From the trusted host, run the approved checks and record the Quality Gate decision.
 task execute
 ```
 
@@ -372,7 +576,9 @@ uncertain launch, inspect whether work and processes remain, then acknowledge
 that uncertainty explicitly with `task execute --reconcile EXECUTION_ID`.
 Reconciliation does not launch another process.
 
-At verification, the controller registers a fresh, uniquely bound attempt
+At verification, invoking legacy `execute` from the host authorizes the
+approved checks directly. Daily `advance` requires `--verify-local`. Legacy
+`execute` registers a fresh, uniquely bound attempt
 before executing an unregistered check. It reuses current passing evidence
 and stops on a failed, incomplete, interrupted, or stale latest attempt.
 Resolve the problem and register a fresh attempt explicitly using the manual
@@ -382,13 +588,13 @@ The controller does not start a review model or accept implementation output
 as review evidence.
 
 Native execution attempts retain references to their artifact directories.
-The controller parses available usage, recording `measured`, `incomplete`,
-or `unavailable`. To link a separately collected rollout, including one from
-a failed implementation or a registered review, use
-`task execute --usage EXECUTION_ID_OR_REVIEW /path/to/rollout.jsonl`.
-Use the literal `review` for the current registered review. The operator
-establishes that a supplied rollout belongs to that session. These records
-do not affect acceptance.
+Automatic discovery records usage as `measured`, `incomplete`, or
+`unavailable`. Use `task execute --usage EXECUTION_ID /path/to/rollout.jsonl`
+for a separately collected rollout. Current native records require a match to
+the recorded exec identity. A repeated matching observation is idempotent.
+For older records without native identity metadata, and for imports using
+the literal `review`, the import is an unverified observation excluded from
+measured usage. Telemetry is informational for the acceptance gate.
 
 The smoke test uses a disposable project and a fake native adapter:
 
