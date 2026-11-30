@@ -13,6 +13,7 @@ from pathlib import Path
 from core.routing.router import TaskAssessment, route
 from core.execution.protocol import required_phases
 from adapters.codex.runtime import inspect_runtime
+from adapters.codex.deployment import deploy, rollback
 
 
 ROOT = Path(__file__).resolve().parent
@@ -179,7 +180,32 @@ def main():
     measurement = commands.add_parser("measure")
     measurement.add_argument("--file", type=Path)
 
+    for operation in ("deploy", "rollback"):
+        deployment = commands.add_parser(operation)
+        deployment.add_argument(
+            "--project", type=Path, required=True
+        )
+        deployment.add_argument(
+            "--apply", action="store_true"
+        )
+
     args = parser.parse_args()
+
+    if args.command in {"deploy", "rollback"}:
+        operation = (
+            deploy if args.command == "deploy" else rollback
+        )
+
+        try:
+            emit(operation(args.project, args.apply))
+        except (OSError, ValueError) as error:
+            emit({
+                "status": "BLOCKED",
+                "reason": str(error),
+            })
+            return 2
+
+        return 0
 
     if args.command == "doctor":
         return doctor()
