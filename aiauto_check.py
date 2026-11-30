@@ -1,52 +1,90 @@
 """Deterministic evidence collection CLI."""
 
 import argparse
+import os
+import signal
+import subprocess
+import sys
+
 from pathlib import Path
 
-from core.quality.collector import collect
+from core.quality.collector import Cancellation, CheckCancelled, collect
 
 
-def main():
+def main(*, streaming=False, standalone=False):
     parser = argparse.ArgumentParser(
         description="Run a trusted deterministic verification command."
     )
-
-    parser.add_argument("--project", type=Path, required=True)
-    parser.add_argument("--check-id", required=True)
-    parser.add_argument("--log", type=Path, required=True)
-    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--project", type=Path, required=True, action=SetOnce)
+    parser.add_argument("--check-id", required=True, action=SetOnce)
+    parser.add_argument("--log", type=Path, required=True, action=SetOnce)
+    parser.add_argument("--receipt", type=Path, action=SetOnce)
+    parser.add_argument("--contract", type=Path, action=SetOnce)
+    parser.add_argument("--timeout", type=int, action=SetOnce)
     parser.add_argument("command", nargs=argparse.REMAINDER)
-
     args = parser.parse_args()
 
     command = args.command
-
     if command and command[0] == "--":
         command = command[1:]
+    timeout = args.timeout if args.timeout is not None else 120
+    if not command or timeout <= 0:
+        parser.error("Command and positive timeout required")
 
-    if not command:
-        parser.error("Explicit command required")
+    cancellation = Cancellation()
+    previous = {signum: signal.signal(signum, cancellation.request)
+                for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    output_fd = None
+    try:
+        if streaming:
+            print("Check:", args.check_id, flush=True)
+            print("Project:", args.project, flush=True)
+            print("Evidence log:", args.log, flush=True)
+            output_fd = sys.stdout.fileno()
+            blocking = os.get_blocking(output_fd)
+            os.set_blocking(output_fd, False)
+        try:
+            result = collect(
+                args.project, args.check_id, tuple(command), args.log, timeout,
+                receipt_path=args.receipt, contract_path=args.contract,
+                output_fd=output_fd, cancellation=cancellation,
+            )
+        finally:
+            if output_fd is not None:
+                os.set_blocking(output_fd, blocking)
+    except (CheckCancelled, OSError, ValueError, TypeError, RuntimeError,
+            subprocess.SubprocessError) as error:
+        signum = cancellation.signum
+        if signum is not None:
+            return 128 + signum
+        parser.error(str(error))
+    else:
+        status = result.evidence.status if result.evidence else "UNKNOWN"
+        if not streaming:
+            print("Check:", args.check_id)
+        print("Status:", status)
+        print("Model inference: NONE")
+        code = 0 if status == "PASS" else 1
+        if streaming:
+            print("Collector exit code:", code)
+            print("Evidence:", args.log)
+        return code
+    finally:
+        # CLI signal policy applies through process exit. Embedded callers
+        # regain their previous handlers when this operation returns.
+        if not standalone:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
 
-    if args.timeout <= 0:
-        parser.error("Timeout must be positive")
 
-    result = collect(
-        args.project.resolve(strict=True),
-        args.check_id,
-        tuple(command),
-        args.log.absolute(),
-        timeout=args.timeout,
-    )
+class SetOnce(argparse.Action):
+    """Reject repeated options that describe a single input."""
 
-    evidence = getattr(result, "evidence", result)
-    status = str(getattr(evidence, "status", "")).upper()
-
-    print("Check:", args.check_id)
-    print("Status:", status or "UNKNOWN")
-    print("Model inference: NONE")
-
-    return 0 if status == "PASS" else 1
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"{option_string} may only be supplied once")
+        setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(standalone=True))

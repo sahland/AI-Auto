@@ -1,0 +1,199 @@
+"""Versioned local evidence handoff (C-QLT-002 through C-QLT-005)."""
+
+import hashlib
+import json
+import math
+import os
+import re
+
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+
+from core.quality.artifacts import artifact, identity
+from core.quality.fingerprint import FINGERPRINT_VERSION, WorkspaceSnapshot
+from core.quality.gate import Evidence, nonempty, valid_state
+
+
+LIMITATIONS = (
+    "Fingerprints cover Git HEAD, the index, tracked files and non-ignored untracked files.",
+    "Snapshots do not observe transient changes or reproduce the execution environment.",
+    "Receipts are developer-controlled local records without authentication.",
+)
+SCHEMA_VERSION = 2
+
+
+@dataclass(frozen=True)
+class Receipt:
+    schema_version: int
+    check_id: str
+    project: str
+    head: str
+    argv: tuple[str, ...]
+    status: str
+    exit_code: int | None
+    before_state: str
+    after_state: str | None
+    log: str
+    log_sha256: str
+    started_at: str
+    duration_seconds: float
+    limitations: tuple[str, ...]
+
+
+    fingerprint_version: int
+    log_identity: tuple[int, int, int]
+    contract_digest: str | None = None
+
+
+def write_receipt(destination, receipt):
+    with destination.open(create=True) as stream:
+        stream.write(json.dumps(asdict(receipt), separators=(",", ":")).encode("ascii"))
+        stream.write(b"\n")
+        stream.flush()
+
+
+def log_digest(stream):
+    before = os.fstat(stream.fileno())
+    stream.seek(0)
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    after = os.fstat(stream.fileno())
+    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+        after.st_size, after.st_mtime_ns, after.st_ctime_ns
+    ):
+        raise ValueError("Evidence log changed while reading")
+    return digest
+
+
+def read_object(path, excluded=None):
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+
+    with artifact(path, excluded) as location, location.open() as stream:
+        data = json.load(stream, object_pairs_hook=unique_pairs)
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
+    return data
+
+
+def absolute_path(value):
+    return nonempty(value) and "\0" not in value and Path(value).is_absolute()
+
+
+def valid_timestamp(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def valid_exit(receipt):
+    code = receipt.exit_code
+    if receipt.status == "PASS":
+        return type(code) is int and code == 0
+    if receipt.status == "FAIL":
+        return type(code) is int and code != 0
+    if receipt.status == "TIMEOUT":
+        return code is None
+    return receipt.status == "INCOMPLETE" and (code is None or type(code) is int)
+
+
+class UnsupportedReceipt(ValueError):
+    pass
+
+
+def valid_argv(argv):
+    return (
+        isinstance(argv, (tuple, list)) and bool(argv)
+        and all(isinstance(arg, str) and arg and "\0" not in arg for arg in argv)
+    )
+
+
+def read_receipt(path, excluded):
+    data = read_object(path, excluded)
+    version = data.get("schema_version")
+    if type(version) is not int:
+        raise ValueError("malformed_receipt")
+    if version != SCHEMA_VERSION:
+        raise UnsupportedReceipt("unsupported_schema")
+    fingerprint_version = data.get("fingerprint_version")
+    if type(fingerprint_version) is not int or fingerprint_version != FINGERPRINT_VERSION:
+        raise UnsupportedReceipt("unsupported_fingerprint")
+    item = Receipt(**data)
+    if not (
+        nonempty(item.check_id)
+        and absolute_path(item.project)
+        and isinstance(item.head, str)
+        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", item.head)
+        and isinstance(item.argv, list)
+        and valid_argv(item.argv)
+        and valid_exit(item)
+        and valid_state(item.before_state)
+        and (item.after_state is None or valid_state(item.after_state))
+        and absolute_path(item.log)
+        and valid_state(item.log_sha256)
+        and isinstance(item.log_identity, list)
+        and len(item.log_identity) == 3
+        and all(type(value) is int and value >= 0 for value in item.log_identity)
+        and (item.contract_digest is None or valid_state(item.contract_digest))
+        and valid_timestamp(item.started_at)
+        and type(item.duration_seconds) in (int, float)
+        and 0 <= item.duration_seconds < math.inf
+        and isinstance(item.limitations, list)
+        and item.limitations
+        and all(nonempty(value) for value in item.limitations)
+    ):
+        raise ValueError("malformed_receipt")
+    return item
+
+
+def validate_receipt(path, current: WorkspaceSnapshot, contract=None):
+    """Read evidence without executing commands. Return passing or negative gate evidence."""
+    try:
+        item = read_receipt(path, current.root_identity)
+    except UnsupportedReceipt as error:
+        return None, str(error)
+    except (ValueError, OSError, TypeError, RuntimeError):
+        return None, "malformed_receipt"
+
+    if item.project != str(current.root):
+        return None, "wrong_project"
+    if contract is not None:
+        if item.contract_digest != contract.digest:
+            return None, "wrong_contract"
+        if contract.checks.get(item.check_id) != tuple(item.argv):
+            return None, "unapproved_command"
+    if item.after_state is None:
+        return None, "state_unavailable"
+    if item.before_state != item.after_state:
+        return None, "workspace_changed"
+    if item.head != current.head or item.after_state != current.state_id:
+        return None, "stale_state"
+
+    try:
+        with artifact(item.log, current.root_identity) as log, log.open() as stream:
+            if identity(log.verify(stream)) != tuple(item.log_identity[:2]):
+                return None, "log_replaced"
+            digest = log_digest(stream)
+            ctime = log.verify(stream).st_ctime_ns
+    except (OSError, ValueError, RuntimeError):
+        return None, "log_unavailable"
+    if digest != item.log_sha256:
+        return None, "log_changed"
+    if ctime != item.log_identity[2]:
+        return None, "log_replaced"
+
+    if item.status == "TIMEOUT":
+        return None, "check_timed_out"
+    if item.status == "INCOMPLETE":
+        return None, "check_incomplete"
+
+    evidence = Evidence(item.check_id, item.status, item.after_state, item.log)
+    return evidence, "check_failed" if item.status == "FAIL" else None

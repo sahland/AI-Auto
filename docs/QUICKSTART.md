@@ -32,6 +32,120 @@ Choose a new external log path for each invocation.
 Only state-preserving verification is supported by this command.
 This is not a sandbox for arbitrary or untrusted programs.
 
+## Evidence handoff and task acceptance
+
+Keep approval, review, receipt, and log files in a developer-controlled
+directory outside the project. The developer supplies a version 1 acceptance
+contract before verification. This example illustrates an ordinary bounded task
+and its exact approved argument vector.
+
+```json
+{
+  "schema_version": 1,
+  "project": "/absolute/canonical/project",
+  "task_id": "project-unit-verification",
+  "scope": "Verify the unit suite for the approved change",
+  "authorization": "verified",
+  "risk": "ordinary",
+  "complexity": "bounded",
+  "checks": {
+    "unit-tests": ["/absolute/path/to/python3", "-m", "unittest", "discover", "-s", "tests", "-q"]
+  },
+  "phases": ["INSPECT", "IMPLEMENT", "VERIFY"],
+  "independent_review": false
+}
+```
+
+Use the actual project path and exact arguments from the approved contract.
+`deterministic` defaults to false. Mandatory phases and the independent review
+flag must agree with the existing routing policy. The digest is SHA-256 over
+the normalized JSON, with sorted keys and compact separators. It binds the
+approval data and does not establish who approved it.
+
+```sh
+project=$(pwd -P)
+evidence_dir=$(mktemp -d)
+evidence_dir=$(cd "$evidence_dir" && pwd -P)
+contract=/path/to/developer-approved-contract.json
+python3 -m aiauto_local --project "$project" --contract "$contract" \
+  --check-id unit-tests --log "$evidence_dir/tests.log" \
+  --receipt "$evidence_dir/tests.json" \
+  -- /absolute/path/to/python3 -m unittest discover -s tests -q
+
+python3 -m aiauto evidence --project "$project" --contract "$contract" \
+  --receipt "$evidence_dir/tests.json"
+
+python3 -m aiauto gate --project "$project" --contract "$contract" \
+  --implementer-id worker --completed INSPECT --completed IMPLEMENT \
+  --completed VERIFY --useful-work --receipt "$evidence_dir/tests.json"
+```
+
+Both collection commands still support checks without a contract or receipt.
+A schema 2 receipt collected without a contract is diagnostic only. Older
+receipts must be recollected for fingerprint version 2. The gate requires an
+approved contract. Risk, authorization, complexity, and required check
+overrides on the gate command are rejected, as are duplicate singleton options.
+Repeated `--receipt` and `--completed` supply evidence and phase progress.
+
+A critical contract requires the `INSPECT`, `PLAN`, `IMPLEMENT`, `VERIFY`,
+and `REVIEW` phases and independent review. Pass `--review /path/to/review.json`
+with a developer-controlled review record. Version 1 review fields are
+`schema_version`, `project`, `task_id`, `contract_digest`, `state_id`,
+`reviewer_id`, `status`, and `reference`. Optional `unresolved_findings` is
+an array of strings. Use the approved project and task IDs and the contract
+digest recorded in the bound receipt. The review records the actual state
+under review. The operator establishes the reviewer's actual independence.
+
+`evidence` emits one JSON line and exits 0 for a current passing receipt,
+1 for rejected evidence, or 2 for invalid arguments, invalid contract, or
+unavailable or changed project state during the operation. `gate` emits one
+JSON line and exits 0 for `ACCEPTED`, 1 for `FAILED`, or 2 for `PARTIAL` or
+`BLOCKED`. Use `--blocker` to report unresolved blockers and
+`--recovery-exhausted` only when applicable. The CLI reads Git state without
+running the recorded check or interpreting log text.
+
+### Evidence boundaries
+
+- Fingerprint version 2 covers HEAD, supported stage-0 index entries (mode,
+  object ID, and path), and tracked plus Git-visible non-ignored untracked
+  paths. Each visible file contributes its path, permissions, size, and bytes,
+  or a missing marker for a missing tracked file. Index entries with nonzero
+  reported flags, including skip-worktree, assume-unchanged, and intent-to-add,
+  and unsupported Git index output are rejected. Conflicted entries, symlinks,
+  gitlinks, and non-regular workspace files are unsupported. Git history beyond
+  HEAD, ignored untracked files, timestamps as state, ownership, extended
+  attributes, environment, external dependencies, and transient edits are
+  outside the fingerprint.
+- Evidence and gate commands take a second snapshot before publishing. These
+  sequential snapshots are not atomic. Keep the workspace, Git metadata,
+  approval and review inputs, and artifact directories quiescent during
+  verification and handoff.
+- Artifact paths use verified POSIX directory and file descriptors and check
+  workspace containment by filesystem identity. Use physical paths, regular
+  singly linked files, and pre-existing external directories. Darwin's
+  system-managed `/tmp` and `/var` aliases are supported. The log is bound by
+  local filesystem identity and SHA-256. Copying or replacing it invalidates
+  the receipt. This model assumes trusted local operators and does not protect
+  against an unrestricted administrator or a user with equivalent access to
+  the workspace and artifacts.
+- The collector manages one POSIX process group and owns the log writer.
+  Timeout or cancellation kills the managed group and reaps the direct child.
+  A lingering group or an output pipe that still has a writer prevents
+  passing evidence. The bridge shares collector lifetime and handles
+  SIGINT, SIGTERM, and SIGHUP. The first event recorded by the collector
+  wins. If a signal handler records cancellation before the publication
+  commit point, the CLI exits with 128 plus that signal number and publishes
+  no receipt. The commit point is the collector's decision to publish, after
+  evidence preparation and immediately before receipt creation. It also applies
+  when no receipt was requested. Once committed, those signals do not change
+  the receipt or the CLI outcome. Publication can still fail on an artifact
+  or I/O error. The durable log is the captured record if the live console
+  falls behind. A process that leaves the group, an uncatchable termination
+  of the collector, and services such as Docker remain outside managed
+  cleanup. Run only trusted commands. Scope is an approved declaration, and
+  the contract does not provide a sandbox or authenticate approvals, receipts,
+  or review identities.
+
 ## Recommended model policy
 
 - Mechanical: no model.

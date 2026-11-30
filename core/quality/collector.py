@@ -1,18 +1,27 @@
 """Collect state-bound evidence from explicit local commands."""
 
-import hashlib
 import os
+import signal
 import subprocess
 import time
 
+from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass
-from pathlib import Path
+from datetime import datetime, timezone
 
-from core.quality.fingerprint import (
-    project_root,
-    workspace_fingerprint,
-)
+from core.quality.artifacts import artifact, identity
+from core.quality.contract import load_contract
+from core.quality.fingerprint import FINGERPRINT_VERSION, workspace_snapshot
 from core.quality.gate import Evidence
+from core.quality.receipt import (
+    SCHEMA_VERSION,
+    LIMITATIONS,
+    Receipt,
+    log_digest,
+    valid_argv,
+    write_receipt,
+)
 
 
 @dataclass(frozen=True)
@@ -24,104 +33,208 @@ class CheckResult:
     reason: str
 
 
+class CheckCancelled(Exception):
+    pass
+
+
+class Cancellation:
+    """The first event decides whether collection may publish."""
+
+    _PUBLICATION = object()
+
+    def __init__(self):
+        self._events = deque()
+
+    def request(self, signum, _frame=None):
+        if not self._events:
+            self._events.append(signum)
+
+    @property
+    def signum(self):
+        if self._events and self._events[0] is not self._PUBLICATION:
+            return self._events[0]
+        return None
+
+    def check(self):
+        signum = self.signum
+        if signum is not None:
+            raise CheckCancelled(signum)
+
+    def commit(self):
+        # Signal handlers and publication compete to append the first event.
+        # deque.append is atomic, so a handler cannot interrupt that transition.
+        self._events.append(self._PUBLICATION)
+        self.check()
+
+
+def signal_group(pid, signum):
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def drain_output(log_fd, output_fd, offset):
+    if output_fd is None:
+        return offset
+    chunk = os.pread(log_fd, 65536, offset)
+    if not chunk:
+        return offset
+    try:
+        return offset + os.write(output_fd, chunk)
+    except BlockingIOError:
+        return offset
+
+
+def execute(argv, root, stream, timeout, output_fd, cancellation):
+    cancellation.check()
+    deadline = time.monotonic() + timeout
+    try:
+        process = subprocess.Popen(
+            argv, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    except OSError:
+        return None, "INCOMPLETE", "Verification command could not start"
+
+    offset = 0
+    code = None
+    pipe_fd = process.stdout.fileno()
+    log_fd = stream.fileno()
+    try:
+        os.set_blocking(pipe_fd, False)
+        while True:
+            cancellation.check()
+            if code is None:
+                code = process.poll()
+                if code is not None and signal_group(process.pid, signal.SIGKILL):
+                    return code, "INCOMPLETE", "Verification left managed descendants"
+            if time.monotonic() >= deadline:
+                return None, "TIMEOUT", "Verification timed out"
+
+            try:
+                chunk = os.read(pipe_fd, 65536)
+            except BlockingIOError:
+                if code is not None:
+                    return code, "INCOMPLETE", "Verification output still has a writer"
+                chunk = None
+
+            if chunk:
+                stream.write(chunk)
+                stream.flush()
+            offset = drain_output(log_fd, output_fd, offset)
+
+            if chunk == b"" and code is not None:
+                break
+            if not chunk:
+                time.sleep(0.025)
+
+        while True:
+            cancellation.check()
+            advanced = drain_output(log_fd, output_fd, offset)
+            if advanced == offset:
+                break
+            offset = advanced
+
+        return code, "PASS" if code == 0 else "FAIL", "Verification completed"
+    finally:
+        try:
+            if process.returncode is None:
+                signal_group(process.pid, signal.SIGKILL)
+                process.wait()
+        finally:
+            process.stdout.close()
+
+
 def collect(
-    project,
-    check_id,
-    argv,
-    log_path,
-    timeout=120,
+    project, check_id, argv, log_path, timeout=120, *,
+    receipt_path=None, contract_path=None, output_fd=None, cancellation=None,
 ):
     if not isinstance(check_id, str) or not check_id.strip():
         raise ValueError("Invalid check identifier")
-
-    if (
-        not isinstance(argv, tuple)
-        or not argv
-        or not all(
-            isinstance(arg, str) and arg and "\0" not in arg
-            for arg in argv
-        )
-    ):
+    if not isinstance(argv, tuple) or not valid_argv(argv):
         raise ValueError("Expected explicit command arguments")
-
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("Invalid timeout")
 
-    root = project_root(project)
+    if cancellation is None:
+        cancellation = Cancellation()
 
-    log_path = Path(log_path).expanduser()
-    log = log_path.parent.resolve(strict=True) / log_path.name
+    before = workspace_snapshot(project)
+    contract = None
+    if contract_path is not None:
+        contract = load_contract(contract_path, before)
+        if receipt_path is None:
+            raise ValueError("A contract-bound check requires a receipt")
+        if contract.checks.get(check_id) != argv:
+            raise ValueError("Check identifier and arguments must match the contract")
 
-    if log.is_relative_to(root):
-        raise ValueError("Evidence log must be outside workspace")
+    with ExitStack() as stack:
+        log = stack.enter_context(artifact(log_path, before.root_identity))
+        log.require_absent()
+        receipt = None
+        if receipt_path is not None:
+            receipt = stack.enter_context(artifact(receipt_path, before.root_identity))
+            receipt.require_absent()
+            if receipt.path.name == log.path.name and os.path.samestat(
+                os.fstat(receipt.parent_fd), os.fstat(log.parent_fd)
+            ):
+                raise ValueError("Receipt and log paths must differ")
 
-    if log.exists() or log.is_symlink():
-        raise ValueError("Evidence log already exists")
+        stream = stack.enter_context(log.open(create=True))
+        if receipt is not None:
+            # Also detects case-folded aliases of the newly created log.
+            receipt.require_absent()
+        timestamp = datetime.now(timezone.utc).isoformat()
+        started = time.monotonic()
+        code, status, reason = execute(
+            argv, before.root, stream, timeout, output_fd, cancellation,
+        )
+        elapsed = time.monotonic() - started
+        digest = log_digest(stream)
 
-    before = workspace_fingerprint(root)
-    started = time.monotonic()
-
-    code = None
-    reason = ""
-
-    fd = os.open(
-        log,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-        0o600,
-    )
-
-    with os.fdopen(fd, "wb") as stream:
+        limitations = LIMITATIONS
         try:
-            result = subprocess.run(
-                argv,
-                cwd=root,
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-                check=False,
-                shell=False,
+            after = workspace_snapshot(before.root)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            after = None
+            limitations += ("The post-check workspace could not be fingerprinted.",)
+
+        evidence = None
+        if after is None:
+            reason = "Workspace state unavailable after verification"
+        elif before != after:
+            reason = "Workspace changed during verification"
+        elif status in ("PASS", "FAIL"):
+            evidence = Evidence(check_id, status, after.state_id, str(log.path))
+
+        log_metadata = log.verify(stream)
+        log_id = (*identity(log_metadata), log_metadata.st_ctime_ns)
+        record = None
+        if receipt is not None:
+            record = Receipt(
+                schema_version=SCHEMA_VERSION,
+                check_id=check_id,
+                project=str(before.root),
+                head=before.head,
+                argv=argv,
+                status=status,
+                exit_code=code,
+                before_state=before.state_id,
+                after_state=after.state_id if after else None,
+                log=str(log.path),
+                log_sha256=digest,
+                started_at=timestamp,
+                duration_seconds=elapsed,
+                limitations=limitations,
+                fingerprint_version=FINGERPRINT_VERSION,
+                log_identity=log_id,
+                contract_digest=contract.digest if contract else None,
             )
 
-            code = result.returncode
+        cancellation.commit()
+        if record is not None:
+            write_receipt(receipt, record)
 
-        except subprocess.TimeoutExpired:
-            reason = "Verification timed out"
-
-        except OSError:
-            reason = "Verification command could not start"
-
-    elapsed = time.monotonic() - started
-
-    with log.open("rb") as stream:
-        log_digest = hashlib.file_digest(
-            stream, "sha256"
-        ).hexdigest()
-
-    after = workspace_fingerprint(root)
-
-    if before != after:
-        return CheckResult(
-            None, code, elapsed, log_digest,
-            "Workspace changed during verification",
-        )
-
-    if code is None:
-        return CheckResult(
-            None, code, elapsed, log_digest, reason
-        )
-
-    evidence = Evidence(
-        check_id=check_id,
-        status="PASS" if code == 0 else "FAIL",
-        state_id=after,
-        reference=str(log),
-    )
-
-    return CheckResult(
-        evidence,
-        code,
-        elapsed,
-        log_digest,
-        "Verification completed",
-    )
+        return CheckResult(evidence, code, elapsed, digest, reason)

@@ -12,6 +12,11 @@ from pathlib import Path
 
 from core.routing.router import TaskAssessment, route
 from core.execution.protocol import required_phases
+from aiauto_check import SetOnce
+from core.quality.contract import load_contract, load_review
+from core.quality.fingerprint import workspace_snapshot
+from core.quality.gate import evaluate
+from core.quality.receipt import validate_receipt
 from adapters.codex.runtime import inspect_runtime
 from adapters.codex.deployment import deploy, rollback
 
@@ -131,8 +136,123 @@ def validate(native=False):
     return 0
 
 
+def emit_handoff(data):
+    print(json.dumps(data, separators=(",", ":")))
+
+
+def task_assessment(args):
+    return TaskAssessment(
+        authorization=args.authorization,
+        risk=args.risk,
+        complexity=args.complexity,
+        deterministic=args.deterministic,
+    )
+
+
+def add_assessment_arguments(parser):
+    parser.add_argument(
+        "--authorization", required=True,
+        choices=("verified", "unknown", "denied"),
+    )
+    parser.add_argument(
+        "--risk", required=True,
+        choices=("ordinary", "critical", "unknown"),
+    )
+    parser.add_argument(
+        "--complexity", required=True,
+        choices=("mechanical", "bounded", "complex", "unknown"),
+    )
+    parser.add_argument("--deterministic", action="store_true")
+
+
+def handoff_error(command, reason):
+    if command == "evidence":
+        emit_handoff({"status": "REJECTED", "reason": reason})
+    else:
+        emit_handoff({"outcome": "BLOCKED", "reasons": [reason]})
+    return 2
+
+
+class HandoffParser(argparse.ArgumentParser):
+    handoff_command = None
+
+    def error(self, message):
+        if self.handoff_command:
+            self.exit(handoff_error(self.handoff_command, "invalid_arguments"))
+        super().error(message)
+
+
+def publish(args, current, payload, code):
+    try:
+        latest = workspace_snapshot(current.root)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return handoff_error(args.command, "state_unavailable")
+    if latest != current:
+        return handoff_error(args.command, "state_changed")
+    emit_handoff(payload)
+    return code
+
+
+def evidence_handoff(args):
+    try:
+        current = workspace_snapshot(args.project)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return handoff_error(args.command, "state_unavailable")
+
+    contract = None
+    if args.contract is not None:
+        try:
+            contract = load_contract(args.contract, current)
+        except (ValueError, OSError, TypeError, RuntimeError):
+            rejected = ({"status": "REJECTED", "reason": "invalid_contract"}
+                        if args.command == "evidence" else
+                        {"outcome": "BLOCKED", "reasons": ["invalid_contract"]})
+            return publish(args, current, rejected, 2)
+
+    if args.command == "evidence":
+        evidence, reason = validate_receipt(args.receipt, current, contract)
+        if reason:
+            return publish(args, current, {"status": "REJECTED", "reason": reason}, 1)
+        return publish(args, current, {
+            "status": "VALID",
+            "check_id": evidence.check_id,
+            "state_id": evidence.state_id,
+        }, 0)
+
+    evidence = []
+    blockers = list(args.blocker)
+    for number, receipt in enumerate(args.receipt, start=1):
+        item, reason = validate_receipt(receipt, current, contract)
+        if item is None:
+            blockers.append(f"Receipt {number}: {reason}")
+        else:
+            evidence.append(item)
+
+    try:
+        review = load_review(args.review, current, contract) if args.review else None
+        decision = evaluate(
+            route=contract.selected_route,
+            completed=tuple(args.completed),
+            required_checks=tuple(contract.checks),
+            evidence=tuple(evidence),
+            state_id=current.state_id,
+            implementer_id=args.implementer_id,
+            review=review,
+            blockers=tuple(blockers),
+            useful_work=bool(args.useful_work),
+            recovery_exhausted=bool(args.recovery_exhausted),
+        )
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return publish(args, current, {
+            "outcome": "BLOCKED", "reasons": ["invalid_gate_inputs"],
+        }, 2)
+
+    code = {"ACCEPTED": 0, "FAILED": 1, "PARTIAL": 2, "BLOCKED": 2}[decision.outcome]
+    return publish(args, current, asdict(decision), code)
+
+
 def main():
-    parser = argparse.ArgumentParser(
+    parser = HandoffParser(
         prog="aiauto",
         description="AI-Auto engineering infrastructure",
     )
@@ -150,32 +270,30 @@ def main():
         action="store_true",
     )
 
-    routing = commands.add_parser("route")
+    add_assessment_arguments(commands.add_parser("route"))
 
-    routing.add_argument(
-        "--authorization",
-        required=True,
-        choices=("verified", "unknown", "denied"),
+    evidence = commands.add_parser(
+        "evidence", help="Validate one local receipt", allow_abbrev=False,
     )
+    evidence.handoff_command = "evidence"
+    evidence.add_argument("--project", type=Path, required=True, action=SetOnce)
+    evidence.add_argument("--receipt", type=Path, required=True, action=SetOnce)
+    evidence.add_argument("--contract", type=Path, action=SetOnce)
 
-    routing.add_argument(
-        "--risk",
-        required=True,
-        choices=("ordinary", "critical", "unknown"),
+    gate = commands.add_parser(
+        "gate", help="Evaluate a developer-approved acceptance contract",
+        allow_abbrev=False,
     )
-
-    routing.add_argument(
-        "--complexity",
-        required=True,
-        choices=(
-            "mechanical", "bounded", "complex", "unknown"
-        ),
-    )
-
-    routing.add_argument(
-        "--deterministic",
-        action="store_true",
-    )
+    gate.handoff_command = "gate"
+    gate.add_argument("--project", type=Path, required=True, action=SetOnce)
+    gate.add_argument("--contract", type=Path, required=True, action=SetOnce)
+    gate.add_argument("--receipt", type=Path, action="append", default=[])
+    gate.add_argument("--completed", action="append", default=[])
+    gate.add_argument("--implementer-id", required=True, action=SetOnce)
+    gate.add_argument("--review", type=Path, action=SetOnce)
+    gate.add_argument("--blocker", action="append", default=[])
+    gate.add_argument("--useful-work", action=SetOnce, nargs=0, const=True)
+    gate.add_argument("--recovery-exhausted", action=SetOnce, nargs=0, const=True)
 
     measurement = commands.add_parser("measure")
     measurement.add_argument("--file", type=Path)
@@ -189,7 +307,11 @@ def main():
             "--apply", action="store_true"
         )
 
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args()
+    if extra:
+        if args.command in {"evidence", "gate"}:
+            return handoff_error(args.command, "invalid_arguments")
+        parser.error("unrecognized arguments: " + " ".join(extra))
 
     if args.command in {"deploy", "rollback"}:
         operation = (
@@ -206,6 +328,9 @@ def main():
             return 2
 
         return 0
+
+    if args.command in {"evidence", "gate"}:
+        return evidence_handoff(args)
 
     if args.command == "doctor":
         return doctor()
@@ -225,14 +350,7 @@ def main():
         return local_command(*command)
 
     if args.command == "route":
-        assessment = TaskAssessment(
-            authorization=args.authorization,
-            risk=args.risk,
-            complexity=args.complexity,
-            deterministic=args.deterministic,
-        )
-
-        result = build_plan(assessment)
+        result = build_plan(task_assessment(args))
 
         emit(result)
 

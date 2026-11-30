@@ -3,10 +3,30 @@
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 
+from dataclasses import dataclass
 from pathlib import Path
+
+from core.quality.artifacts import identity
+
+
+FINGERPRINT_VERSION = 2
+INDEX_DEBUG = re.compile(
+    rb"  ctime: [0-9]+:[0-9]+\n  mtime: [0-9]+:[0-9]+\n"
+    rb"  dev: [0-9]+\tino: [0-9]+\n  uid: [0-9]+\tgid: [0-9]+\n"
+    rb"  size: [0-9]+\tflags: ([0-9a-f]+)\n"
+)
+
+
+@dataclass(frozen=True)
+class WorkspaceSnapshot:
+    root: Path
+    head: str
+    state_id: str
+    root_identity: tuple[int, int]
 
 
 def git(root, *args):
@@ -15,8 +35,10 @@ def git(root, *args):
         if not key.startswith("GIT_")
     }
 
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+
     return subprocess.run(
-        ["git", "-C", str(root), *args],
+        ["git", "-c", "core.fsmonitor=false", "-C", str(root), *args],
         env=env,
         capture_output=True,
         check=True,
@@ -25,37 +47,49 @@ def git(root, *args):
 
 
 def project_root(project):
-    root = Path(project).expanduser().resolve(strict=True)
+    try:
+        root = Path(project).expanduser().resolve(strict=True)
+        actual = Path(os.fsdecode(
+            git(root, "rev-parse", "--show-toplevel").rstrip(b"\n")
+        )).resolve(strict=True)
+    except RuntimeError as error:
+        raise ValueError("Cannot resolve Git project root") from error
 
-    actual = Path(os.fsdecode(
-        git(root, "rev-parse", "--show-toplevel").rstrip(b"\n")
-    )).resolve()
-
-    if actual != root:
+    if not actual.samefile(root):
         raise ValueError("Expected explicit Git project root")
 
-    return root
+    return actual
+
+
+def supported_index(root):
+    raw = git(root, "ls-files", "--stage", "--debug", "-z")
+    entries = []
+    cursor = 0
+    while cursor < len(raw):
+        end = raw.index(b"\0", cursor)
+        entry = raw[cursor:end]
+        debug = INDEX_DEBUG.match(raw, end + 1)
+        if debug is None or int(debug[1], 16) != 0:
+            raise ValueError("Unsupported Git index flags or format")
+        metadata, _ = entry.split(b"\t", 1)
+        mode, _, stage = metadata.split()
+        if stage != b"0" or mode not in {b"100644", b"100755"}:
+            raise ValueError("Unsupported Git index entry")
+        entries.append(entry + b"\0")
+        cursor = debug.end()
+    return b"".join(entries)
 
 
 def workspace_fingerprint(project):
+    return workspace_snapshot(project).state_id
+
+
+def workspace_snapshot(project):
     root = project_root(project)
 
+    root_identity = identity(root.stat())
     head = git(root, "rev-parse", "--verify", "HEAD")
-
-    index = git(root, "ls-files", "--stage", "-z")
-
-    for entry in index.split(b"\0"):
-        if not entry:
-            continue
-
-        metadata, _ = entry.split(b"\t", 1)
-        mode, _, stage = metadata.split()
-
-        if stage != b"0":
-            raise ValueError("Unmerged index entries")
-
-        if mode not in {b"100644", b"100755"}:
-            raise ValueError("Unsupported tracked file type")
+    index = supported_index(root)
 
     names = git(
         root,
@@ -72,7 +106,7 @@ def workspace_fingerprint(project):
         digest.update(len(data).to_bytes(8, "big"))
         digest.update(data)
 
-    include(b"aiauto-workspace-v1")
+    include(f"aiauto-workspace-v{FINGERPRINT_VERSION}".encode("ascii"))
     include(head)
     include(index)
 
@@ -123,4 +157,8 @@ def workspace_fingerprint(project):
 
         include(content.digest())
 
-    return digest.hexdigest()
+    if identity(root.stat()) != root_identity:
+        raise ValueError("Project directory changed during fingerprinting")
+    return WorkspaceSnapshot(
+        root, head.decode("ascii").strip(), digest.hexdigest(), root_identity
+    )
