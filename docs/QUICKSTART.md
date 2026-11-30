@@ -265,6 +265,111 @@ The file is synced before rename, and the directory entry has no crash-durabilit
 guarantee. Memory is contextual data subordinate to runtime permissions,
 developer authorization, applicable instructions, and approved task requirements.
 
+## Daily Codex integration
+
+Install or update the skill in the target checkout. Set `aiauto` to the
+absolute path of the AI-Auto checkout containing this version. Run this from
+inside the target Git checkout:
+
+```sh
+aiauto=/absolute/path/to/AI-Auto
+python3 "$aiauto/aiauto.py" install-work --project "$(git rev-parse --show-toplevel)"
+```
+
+Repeat the command to verify an identical installation. If an existing copy
+differs, review both skill files and rerun with `--replace` only if you
+authorize replacing them. The installer targets the project-local
+`.agents/skills/aiauto-work` directory. The auxiliary deployment bundle
+is separate.
+
+If installation stops partway through, rerun the same command. It fills in a
+missing file when all present managed files match. A differing file still
+requires explicit replacement. New files use exclusive rename on macOS and
+Linux. The installer stops if the platform or filesystem lacks that operation.
+
+If an earlier installer left a hard link, both modes reject the affected
+managed file. From the project root, inspect inode numbers and link counts:
+
+```sh
+skill="$(git rev-parse --show-toplevel)/.agents/skills/aiauto-work"
+ls -lai "$skill"
+```
+
+A managed file with a link count above one has another name for the same
+inode. Matching inode numbers in that directory identify aliases. A temporary
+filename alone establishes no provenance. If you confirm the interrupted
+installation and want to recover it, move the affected managed file to a
+private backup directory, leaving all aliases intact. For an affected
+`SKILL.md`, run:
+
+```sh
+backup="$(mktemp -d)"
+mv -i "$skill/SKILL.md" "$backup/"
+python3 "$aiauto/aiauto.py" install-work --project "$(git rev-parse --show-toplevel)"
+```
+
+Use `controller-root` in the move if that is the affected file. Review any
+remaining differing managed file before authorizing replacement. Staging
+files left by interruption before rename are ignored by the installer.
+
+In Codex, invoke the skill and state the actual engineering task:
+
+```text
+$aiauto-work
+Add validation for empty product names and cover it with the unit tests.
+```
+
+Supply the task ID when continuing work. The task record retains the approved
+contract path. For a new task, review the proposed scope, route, and exact check arguments before
+authorizing the contract and check execution. A route preview is planning
+output. Authorization comes from the operator. Store each approved contract
+outside the target checkout and retain the approved bytes for future resumes
+and recovery. The [acceptance contract example](#evidence-handoff-and-task-acceptance)
+shows the required fields.
+
+On a checkout that requires initialization, use the
+[one-time checkout upgrade](#one-time-checkout-upgrade) after the owner
+confirms the default and every known custom task store. Use the same task
+store on resume. Approved memory is retrieved from the persistent project
+memory namespace, using the default store or an explicit `--memory-store`.
+Existing approved memory can be reused across tasks for that checkout.
+
+For host-only verification, Codex registers the approved check and presents
+one shell command. Run it in the authorized host terminal and tell Codex when the
+run finishes. The receipt is written directly to the shared task artifacts.
+The host needs the same controller, executable, checkout, and artifact paths.
+Codex resumes from the registered attempt without transferring logs, and the
+gate revalidates the receipt against the current checkout.
+
+Before starting implementation, inspect `task status` for a STARTED
+interactive attempt. Its continuing owning session should use plain
+`task advance` to obtain the checkpoint. If that session stopped, explicitly
+reconcile the existing attempt before opening another with
+`task advance --interactive start`. Keep ownership with the original attempt
+until confirmed reconciliation or completion.
+
+### Daily recovery
+
+| Situation | Operator action |
+| --- | --- |
+| Verification infrastructure failure | Resolve the environment problem. Ask Codex to register a fresh attempt for the failed check and run its new host command. |
+| Implementation failure | When implementation work has stopped, record `advance --interactive failed`. Decide whether to authorize a fresh interactive attempt. |
+| Interrupted execution | Confirm the owning implementation and any remaining processes have stopped. Run `advance --reconcile ATTEMPT_ID` from the owning task and store. |
+| Stale evidence | Inspect the current changes. Register a fresh attempt for each stale check and obtain a current review when required. |
+| Changed acceptance contract | Preserve the original approved contract. Approve a new file with a distinct ID and register it using `task start --recovery-of ORIGINAL_TASK_ID` in the same project and store. For an already linked recovery, use its original task ID. |
+
+At completion, `task economics --compact` reports current and recorded
+outcomes, attempt counts by status, checkpoints, and measurement completeness.
+Interactive usage is unknown. Native usage retains its measurement
+classification and missing counters remain `null`. Use the full
+`task economics` report for attempt-level history.
+
+Run the disposable daily integration smoke test from the AI-Auto checkout:
+
+```sh
+python3 -m unittest discover -s tests -p test_task.py -k test_daily_integration_smoke -v
+```
+
 ## Daily workflow for an approved task
 
 Run AI-Auto from its checkout. Keep the approved contract outside the target
@@ -394,17 +499,15 @@ Daily `advance` runs approved checks only with explicit `--verify-local`
 authorization. Run that command from a trusted host terminal with the tools
 and permissions required by the contract. A sandboxed session can stop at
 `verify_locally` and leave execution to the host. If the sandbox cannot access
-the task store, run the task commands from the host too. For a registered handoff through the streaming bridge, use the
-`verification` values printed by the first command:
+the task store, run the task commands from the host too. For a registered handoff through the streaming bridge:
 
 ```sh
 task advance --register-check unit-tests
-# On the host, set attempt_id, receipt, and log to the returned values.
-python3 -m aiauto_local --project "$project" --contract "$contract" \
-  --check-id unit-tests --attempt-id "$attempt_id" --receipt "$receipt" --log "$log" \
-  -- /absolute/path/to/python3 -m unittest discover -s tests -q
-task advance
 ```
+
+Run the emitted `verification.command` verbatim from an authorized host shell.
+The command includes the registered attempt, artifact paths, and exact
+approved argument vector. After it finishes, continue with `task advance`.
 
 Use the contract's exact check ID and argument vector. Current passing receipts
 are reused. A failed, incomplete, or stale attempt blocks advancement. After

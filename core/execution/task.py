@@ -395,7 +395,10 @@ def run(args, current, project, store):
     if action == "economics":
         decision, _, checks = assess(state, current, contract, phase)
         result = economics.report(state, decision, checks, current, contract, original_id)
-        result["history"] = history_references(state)
+        if args.compact:
+            result = economics.compact(result)
+        else:
+            result["history"] = history_references(state)
         fresh()
         lock.verify(lock_stream)
         return result, 0
@@ -501,7 +504,8 @@ def add_task_command(commands, singleton):
     start.add_argument("--implementer-id", required=True, action=singleton)
     start.add_argument("--recovery-of", action=singleton, metavar="ORIGINAL_TASK_ID")
     actions.add_parser("status", allow_abbrev=False)
-    actions.add_parser("economics", allow_abbrev=False)
+    economics = actions.add_parser("economics", allow_abbrev=False)
+    economics.add_argument("--compact", action="store_true")
     context = actions.add_parser("context", allow_abbrev=False)
     context.add_argument("--memory-store", type=Path)
     context.add_argument("--scope", required=True)

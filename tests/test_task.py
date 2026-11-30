@@ -679,6 +679,10 @@ class TaskExecutionTests(unittest.TestCase):
         _, first, _ = self.execute("--allow-inference", "--native-home", home, launch=fake)
         attempt = first["execution"]["id"]
         self.assertEqual(first["execution"]["usage"]["status"], "measured")
+        economics = self.task("economics", "--compact")
+        self.assertEqual(economics["native_usage"]["usage_status"], "measured")
+        self.assertEqual(economics["native_usage"]["tokens"]["total_tokens"], 1100)
+        self.assertIsNone(economics["interactive_usage"])
         copied = self.base / "copied-observation.jsonl"
         copied.write_bytes(rollout.read_bytes())
         for path in (rollout, copied):
@@ -737,6 +741,49 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertIsNone(observed["tokens"])
         self.assertEqual(observed["unverified_tokens"]["total_tokens"], 1100)
         self.assertNotIn(str(rollout), json.dumps(self.task("status")))
+
+    def test_daily_integration_smoke(self):
+        quoted_contract = self.base / "approved 'contract' $(fixture).json"
+        self.contract.rename(quoted_contract)
+        self.contract = quoted_contract
+        self.upgrade(stores=())
+        # Point the subprocess fixtures at the enrolled default-store namespace.
+        self.store = self.base / "default-tasks"
+        self.start()
+        self.advance("--complete", "INSPECT", code=2)
+
+        memory = ("memory", "--project", self.project, "--store", self.memory_store)
+        candidate = json.loads(self.cli(*memory, "candidate", "api", "--scope", ".",
+                                       "--source", "api.txt", "--category", "invariant",
+                                       "--statement", "Stable API"))
+        self.cli(*memory, "approve", "api", "--approved-by", "developer",
+                 "--expect", candidate["candidate_sha256"])
+        context = self.task("context", "--record", "--memory-store", self.memory_store,
+                            "--scope", ".", "--term", "API", "--budget", 512)
+        self.assertEqual([record["id"] for record in context["records"]], ["api"])
+
+        self.advance("--interactive", "start", code=2)
+        self.source.write_text("Implemented in the current session")
+        self.assertEqual(self.advance("--complete", "IMPLEMENT", code=2)["next_action"],
+                         "verify_locally")
+        handoff = self.advance("--register-check", "tests", code=2)["verification"]
+        local = subprocess.run(["/bin/sh", "-ec", handoff["command"]], cwd=self.base,
+                               capture_output=True, text=True)
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertEqual(self.advance()["next_action"], "done")
+        state = self.task("status")
+        self.assertNotIn("execution", state)
+        self.assertEqual(len(state["attempts"]), 1)
+
+        economics = self.task("economics", "--compact")
+        self.assertEqual((economics["outcome"], economics["last_recorded_outcome"]),
+                         ("ACCEPTED", "ACCEPTED"))
+        self.assertEqual(economics["interactive_usage"], "unknown")
+        self.assertIsNone(economics["native_usage"])
+        self.assertEqual(economics["implementation_attempts"], {"interactive": {"INSPECTED": 1}})
+        self.assertEqual(economics["verification_attempts"], {"PASS": 1})
+        self.assertEqual(economics["memory_records_returned"], 1)
+        self.assertGreater(economics["operator_checkpoints"], 0)
 
     def test_daily_workflow_smoke(self):
         self.start()

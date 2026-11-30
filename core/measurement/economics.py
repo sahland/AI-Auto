@@ -2,6 +2,8 @@
 
 import hashlib
 
+from collections import Counter
+
 from core.context.memory import encode
 from core.quality.receipt import read_receipt
 
@@ -127,4 +129,28 @@ def report(state, decision, checks, current, contract, original):
             "implementation_durations": duration_status(implementation_attempts),
             "verification_durations": verification_status,
         },
+    }
+
+
+def compact(report):
+    implementations = {}
+    native_usage = None
+    for attempt in report["implementation_attempts"]:
+        mode = attempt["mode"]
+        implementations.setdefault(mode, Counter())[attempt["status"]] += 1
+        if mode == "native":
+            native_usage = {key: attempt[key] for key in (
+                "usage_status", "tokens", "duration_seconds", "requested_model", "observed_model",
+            )}
+    return {
+        **{key: report[key] for key in (
+            "task_id", "logical_task_id", "outcome", "last_recorded_outcome",
+            "verification_duration_seconds", "memory_retrievals",
+            "memory_records_returned", "completeness",
+        )},
+        "implementation_attempts": implementations,
+        "verification_attempts": dict(Counter(item["status"] for item in report["verification_attempts"])),
+        "operator_checkpoints": len(report["operator_checkpoints"]),
+        "native_usage": native_usage,
+        "interactive_usage": "unknown" if "interactive" in implementations else None,
     }

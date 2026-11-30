@@ -20,7 +20,7 @@ from core.quality.fingerprint import workspace_snapshot
 from core.quality.gate import evaluate
 from core.quality.receipt import validate_receipt
 from adapters.codex.runtime import inspect_runtime
-from adapters.codex.deployment import deploy, rollback
+from adapters.codex.deployment import deploy, install_work, rollback
 
 
 ROOT = Path(__file__).resolve().parent
@@ -311,11 +311,23 @@ def main():
             "--apply", action="store_true"
         )
 
+    work_install = commands.add_parser("install-work", allow_abbrev=False)
+    work_install.add_argument("--project", type=Path, required=True)
+    work_install.add_argument("--replace", action="store_true")
+
     args, extra = parser.parse_known_args()
     if extra:
         if args.command in {"evidence", "gate"}:
             return handoff_error(args.command, "invalid_arguments")
         parser.error("unrecognized arguments: " + " ".join(extra))
+
+    if args.command == "install-work":
+        try:
+            emit(install_work(args.project, replace=args.replace))
+        except (OSError, ValueError) as error:
+            emit({"status": "BLOCKED", "reason": str(error)})
+            return 2
+        return 0
 
     if args.command in {"deploy", "rollback"}:
         operation = (

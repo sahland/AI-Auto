@@ -5,10 +5,12 @@ import os
 import pwd
 import re
 import signal
+import sys
 import time
 
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from shlex import join
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -468,6 +470,8 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
         return report("run_registered_check", handoff={
             "check_id": entry["check_id"], "attempt_id": entry["attempt_id"],
             "receipt": entry["receipt"], "log": str(log),
+            "command": host_check_command(root, state["contract"], entry, log,
+                                          contract.checks[entry["check_id"]]),
         })
 
     if interactive_started:
@@ -603,3 +607,14 @@ def register_check(state, current, contract, phase, lock, check):
     state["history"].append(str(log))
     state["next_action"] = "resolve_verification"
     return entry, log
+
+
+def host_check_command(root, contract_path, entry, log, argv):
+    controller_root = Path(__file__).resolve().parents[2]
+    command = [
+        sys.executable, str(controller_root / "aiauto_local.py"), "--project", str(root),
+        "--contract", contract_path, "--check-id=" + entry["check_id"],
+        "--attempt-id", entry["attempt_id"], "--receipt", entry["receipt"],
+        "--log", str(log), "--", *argv,
+    ]
+    return join(command)

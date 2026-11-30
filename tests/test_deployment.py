@@ -152,3 +152,124 @@ class DeploymentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkSkillInstallationTests(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name).resolve()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.skill = self.root / ".agents/skills/aiauto-work"
+
+    def install(self, **kwargs):
+        from adapters.codex.deployment import install_work
+        return install_work(self.root, **kwargs)
+
+    def test_fresh_install_and_identical_update(self):
+        self.assertEqual(self.install()["status"], "INSTALLED")
+        before = (self.skill / "SKILL.md").stat().st_ino
+        self.assertEqual(self.install()["status"], "ALREADY_INSTALLED")
+        self.assertEqual((self.skill / "SKILL.md").stat().st_ino, before)
+
+    def test_customized_install_requires_explicit_replacement(self):
+        self.install()
+        pointer = self.skill / "controller-root"
+        original = pointer.read_bytes()
+        pointer.write_text("custom")
+        unrelated = self.skill / "notes"
+        unrelated.write_text("keep")
+        skill = self.skill / "SKILL.md"
+        skill.write_text("custom instructions")
+        with self.assertRaisesRegex(ValueError, "--replace"):
+            self.install()
+        self.assertEqual(skill.read_text(), "custom instructions")
+        self.assertEqual(pointer.read_text(), "custom")
+        self.assertEqual(self.install(replace=True)["status"], "REPLACED")
+        self.assertEqual(pointer.read_bytes(), original)
+        self.assertEqual(unrelated.read_text(), "keep")
+
+    def test_symlink_component_and_file_are_rejected_even_with_replace(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.root / ".agents").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            self.install(replace=True)
+        self.assertEqual(list(outside.iterdir()), [])
+        (self.root / ".agents").unlink()
+        self.install()
+        victim = outside / "keep"
+        victim.write_text("keep")
+        skill = self.skill / "SKILL.md"
+        skill.write_text("custom instructions")
+        pointer = self.skill / "controller-root"
+        pointer.unlink()
+        pointer.symlink_to(victim)
+        with self.assertRaises(OSError):
+            self.install(replace=True)
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertEqual(skill.read_text(), "custom instructions")
+
+    def test_requires_explicit_git_root(self):
+        from adapters.codex.deployment import install_work
+        child = self.root / "child"
+        child.mkdir()
+        with self.assertRaises(ValueError):
+            install_work(child)
+
+    def test_interruption_after_publication_leaves_recoverable_partial_install(self):
+        import subprocess
+        import sys
+
+        script = """
+import os
+import sys
+from adapters.codex import deployment
+
+def terminate_after(publish):
+    def interrupted(*args, **kwargs):
+        publish(*args, **kwargs)
+        os._exit(73)
+    return interrupted
+
+if hasattr(deployment, "publish_new"):
+    deployment.publish_new = terminate_after(deployment.publish_new)
+else:
+    os.link = terminate_after(os.link)
+deployment.install_work(sys.argv[1])
+"""
+        stopped = subprocess.run([sys.executable, "-c", script, str(self.root)])
+        self.assertEqual(stopped.returncode, 73)
+        installed = self.skill / "SKILL.md"
+        self.assertEqual(installed.stat().st_nlink, 1)
+        self.assertFalse((self.skill / "controller-root").exists())
+        self.install()
+        self.assertEqual(self.install()["status"], "ALREADY_INSTALLED")
+
+    def test_unrelated_hard_link_is_rejected_even_with_replace(self):
+        import os
+
+        self.install()
+        installed = self.skill / "SKILL.md"
+        alias = self.skill / (".11111111111111111111111111111111.tmp")
+        os.link(installed, alias)
+        for replace in (False, True):
+            with self.assertRaises(ValueError):
+                self.install(replace=replace)
+        self.assertTrue(installed.samefile(alias))
+
+    def test_exclusive_publication_preserves_a_racing_destination(self):
+        from unittest.mock import patch
+        from adapters.codex import deployment
+
+        publish = deployment.publish_new
+
+        def create_destination_first(fd, source, destination):
+            (self.skill / destination).write_text("concurrent edit")
+            publish(fd, source, destination)
+
+        with patch.object(deployment, "publish_new", side_effect=create_destination_first):
+            with self.assertRaises(FileExistsError):
+                self.install()
+        self.assertEqual((self.skill / "SKILL.md").read_text(), "concurrent edit")
