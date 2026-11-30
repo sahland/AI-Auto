@@ -1,0 +1,36 @@
+schema_version = 1
+runtime = "codex"
+status = "unverified"
+
+[profiles.deterministic]
+uses_model = false
+
+[profiles.economy]
+uses_model = true
+model = "gpt-6.1-terra"
+reasoning_effort = "low"
+
+[profiles.balanced]
+uses_model = true
+model = "gpt-6.2-sol"
+reasoning_effort = "low"
+
+[profiles.complex]
+uses_model = true
+model = "gpt-6.2-sol"
+reasoning_effort = "medium"
+
+[profiles.critical]
+uses_model = true
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
+
+[profiles.independent_review]
+uses_model = true
+model = "gpt-6.2-sol"
+reasoning_effort = "high"
+
+[profiles.escalation]
+uses_model = true
+model = "gpt-6.2-astra"
+reasoning_effort = "high"
