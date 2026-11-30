@@ -189,3 +189,79 @@ Use telemetry as evidence, not a billing estimate.
 - No proven universal token savings.
 - No fully integrated general-purpose execution controller.
 - FullBuy pilot deferred.
+
+## Verified project memory
+
+Use this optional context after identifying applicable instructions and the
+task contract. Memory stays under `~/.local/state/aiauto/memory` by default.
+Use `--store` before the action to choose another directory outside the target
+project. The project must be an explicit Git root. Its canonical path and
+directory identity bind its records to this local checkout.
+
+Example for a target whose `src/API.md` supports the statement:
+
+```sh
+project=/absolute/path/to/project
+python3 -m aiauto memory --project "$project" candidate stable-api \
+  --category invariant --statement 'The API uses stable identifiers.' \
+  --scope src --tag api --source src/API.md
+
+# The developer reviews the full candidate and its sources, then supplies the shown digest.
+python3 -m aiauto memory --project "$project" approve stable-api \
+  --approved-by developer --expect "$reviewed_candidate_sha256"
+
+python3 -m aiauto memory --project "$project" validate
+python3 -m aiauto memory --project "$project" retrieve \
+  --scope src --term identifiers --tag api --budget 4096
+```
+
+Candidate output contains the complete record and `candidate_sha256`. Use a new
+ID to replace a stale record after reviewing the updated sources. Supply
+`--source` once for each supporting file. Approval records the declared
+developer identity, UTC timestamp, and exact candidate digest. The developer
+may attach an existing accepted evidence reference with `--evidence-ref`.
+That reference is historical provenance. Use the evidence and gate commands
+for current verification or acceptance.
+
+Keep the store under developer control. The operator establishes who may run
+approval and who may write to the store. Any process with that write access
+can alter local records or declare an approver ID. Review source support and
+the statement's semantics before approval. Source SHA-256 checks validate
+bytes and paths. Whole supporting files are hashed, so an edit anywhere in a
+cited file invalidates the record when observed. An observed stale status
+persists even if the original bytes reappear. Approval and retrieval re-read
+the relevant sources before publication. Sequential source checks are not an
+atomic filesystem snapshot. Use quiescent sources, instructions, and store
+paths. Edits between reads and arbitrary concurrent writers are outside the
+freshness guarantee. Moving or recreating a checkout can
+change its memory namespace.
+
+Scopes are existing project-relative directories, with `.` for project-wide
+applicability. Use exact directory-entry spelling. Case aliases are rejected,
+and distinct names on case-sensitive filesystems stay distinct. Retrieval matches all requested case-folded words against the
+statement, category, and tags, and all requested tags against the record tags.
+A matching record must apply to the requested scope or an ancestor. Results
+use stable ID order. The budget covers the full UTF-8 JSON line and its
+newline. The response includes whole instruction texts from
+`AGENTS.md` and `AGENTS.override.md` at the root and along the requested
+scope. Supply every other applicable instruction path with `--instruction`.
+When both instruction filenames exist in a directory, provide the complete
+applicable inventory in the order established by your runtime or operator.
+The response carries that order in `instruction_order`. Automatic discovery
+order serves presentation only. These files take priority over memory records
+in the budget. Initially absent automatic files are optional. A file that
+disappears or changes during reading causes rejection.
+`omitted_records` counts matching records left out. Retrieval fails with
+no context output if the instruction texts cannot fit or if explicitly
+supplied instructions cannot be read.
+
+`validate` reports record statuses and exits 1 if any record is stale.
+All memory commands exit 2 for rejected input or unavailable required data.
+
+Record publication commits at the descriptor-relative rename. A store rotation
+detected before commit aborts the write and may leave a temporary file in the
+retired directory. A rotation after commit does not invalidate that completed
+rename. The final identity check and rename are separate filesystem operations.
+The file is synced before rename, and the directory entry has no crash-durability
+guarantee. Memory is contextual data subordinate to runtime permissions,
+developer authorization, applicable instructions, and approved task requirements.

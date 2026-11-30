@@ -10,6 +10,7 @@ import tomllib
 from dataclasses import asdict
 from pathlib import Path
 
+from core.context.memory import add_memory_command, memory_command
 from core.routing.router import TaskAssessment, route
 from core.execution.protocol import required_phases
 from aiauto_check import SetOnce
@@ -263,6 +264,7 @@ def main():
     )
 
     commands.add_parser("doctor")
+    add_memory_command(commands)
 
     validation = commands.add_parser("validate")
     validation.add_argument(
@@ -331,6 +333,9 @@ def main():
 
     if args.command in {"evidence", "gate"}:
         return evidence_handoff(args)
+
+    if args.command == "memory":
+        return memory_command(args)
 
     if args.command == "doctor":
         return doctor()

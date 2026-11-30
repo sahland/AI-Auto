@@ -28,12 +28,21 @@ def artifact_path(path):
 
 
 @contextmanager
-def directory(path, excluded):
+def directory(path, excluded, *, create=False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags)
     try:
         for part in path.parts[1:]:
-            child = os.open(part, flags, dir_fd=fd)
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
             if identity(os.fstat(fd)) == excluded:
@@ -75,7 +84,7 @@ class Artifact:
             return opened
 
     @contextmanager
-    def open(self, *, create=False):
+    def open(self, *, create=False, verify_on_close=True):
         self.verify()
         flags = os.O_NOFOLLOW | os.O_NONBLOCK
         if create:
@@ -85,7 +94,8 @@ class Artifact:
             self.verify(stream)
             os.set_blocking(fd, True)
             yield stream
-            self.verify(stream)
+            if verify_on_close:
+                self.verify(stream)
 
 
 @contextmanager

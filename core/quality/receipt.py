@@ -65,7 +65,7 @@ def log_digest(stream):
     return digest
 
 
-def read_object(path, excluded=None):
+def read_json_object(stream):
     def unique_pairs(pairs):
         result = {}
         for key, value in pairs:
@@ -74,11 +74,15 @@ def read_object(path, excluded=None):
             result[key] = value
         return result
 
-    with artifact(path, excluded) as location, location.open() as stream:
-        data = json.load(stream, object_pairs_hook=unique_pairs)
+    data = json.load(stream, object_pairs_hook=unique_pairs)
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
     return data
+
+
+def read_object(path, excluded=None):
+    with artifact(path, excluded) as location, location.open() as stream:
+        return read_json_object(stream)
 
 
 def absolute_path(value):
