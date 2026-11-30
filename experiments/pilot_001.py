@@ -411,13 +411,19 @@ def verify(label, project, run):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--allow-inference", action="store_true")
+    parser.add_argument("--output-economy", action="store_true")
     args = parser.parse_args()
 
     if not args.allow_inference:
         raise SystemExit("Explicit inference consent required")
 
     run = Path(tempfile.mkdtemp(
-        prefix="swiftly-comparison-", dir=STATE
+        prefix=(
+            "swiftly-economy-"
+            if args.output_economy
+            else "swiftly-comparison-"
+        ),
+        dir=STATE
     ))
 
     print("Artifacts:", run, flush=True)
@@ -462,6 +468,23 @@ def main():
         "3444cd55958e967bf30bb2e38fd86a55ba369c600d244eb22115b988f414fdf3"
     )
 
+    experiment = (
+        "PILOT-002" if args.output_economy else "PILOT-001"
+    )
+
+    if args.output_economy:
+        context = (
+            ROOT / "core/context/OUTPUT_ECONOMY.md"
+        ).read_text()
+
+    print("Experiment:", experiment, flush=True)
+    print(
+        "Treatment:",
+        "output economy" if args.output_economy
+        else "targeted context map",
+        flush=True,
+    )
+
     execute_arm("baseline", baseline, run, canary, "")
     execute_arm("treatment", treatment, run, canary, context)
 
@@ -477,7 +500,7 @@ def main():
         json.dumps(results, indent=2) + "\n"
     )
 
-    print("\n=== PILOT-001 RESULT ===")
+    print(f"\n=== {experiment} RESULT ===")
     print(json.dumps(results, indent=2))
     print("Artifacts:", run)
     print("Automatic merge: NONE")
