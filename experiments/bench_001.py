@@ -142,7 +142,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prepare_project(root, source=SOURCE):
+def prepare_project(root, source=SOURCE, fixtures=None):
     root.mkdir()
 
     subprocess.run(
@@ -152,7 +152,26 @@ def prepare_project(root, source=SOURCE):
 
     (root / "intervals.py").write_text(source)
 
-    git(root, "add", "intervals.py")
+    fixtures = fixtures or {}
+
+    for name, content in fixtures.items():
+        relative = Path(name)
+
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or ".git" in relative.parts
+            or name == "intervals.py"
+        ):
+            raise ValueError("Invalid fixture path")
+
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        with target.open("x") as stream:
+            stream.write(content)
+
+    git(root, "add", "--", "intervals.py", *fixtures)
 
     git(
         root,
@@ -353,6 +372,8 @@ def main(
     checker_code=CHECKER,
     order=("baseline", "treatment"),
     treatment_context="full",
+    fixtures=None,
+    policy_override=None,
 ):
     parser = argparse.ArgumentParser()
 
@@ -393,8 +414,8 @@ def main(
     baseline = run / "baseline"
     treatment = run / "treatment"
 
-    prepare_project(baseline, source)
-    prepare_project(treatment, source)
+    prepare_project(baseline, source, fixtures)
+    prepare_project(treatment, source, fixtures)
 
     checker = run / "verify.py"
     checker.write_text(checker_code)
@@ -421,6 +442,12 @@ def main(
             ROOT / "core/context/global.AGENTS.md"
         ).read_text()
     )
+
+    if policy_override is not None:
+        if treatment_context != "minimal":
+            raise ValueError("Expected minimal context")
+
+        policy_text = policy_override
 
     print(f"=== {benchmark_id.upper()} ===", flush=True)
     print("Profile:", PROFILE, flush=True)
