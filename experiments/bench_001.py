@@ -13,7 +13,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from adapters.codex.deployment import deploy
-from adapters.codex.execution import execute
+from adapters.codex.execution import execute, isolated_environment
+from adapters.codex.runtime import resolve_binary
 from adapters.codex.telemetry import analyze_file
 from core.quality.collector import collect
 from core.quality.fingerprint import git
@@ -131,7 +132,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prepare_project(root):
+def prepare_project(root, source=SOURCE):
     root.mkdir()
 
     subprocess.run(
@@ -139,7 +140,7 @@ def prepare_project(root):
         check=True,
     )
 
-    (root / "intervals.py").write_text(SOURCE)
+    (root / "intervals.py").write_text(source)
 
     git(root, "add", "intervals.py")
 
@@ -215,7 +216,23 @@ def event_summary(path):
     }
 
 
-def run_arm(label, project, directory, checker):
+def verification_command(*argv):
+    env = isolated_environment(HOME)
+
+    return (
+        "/usr/bin/env", "-i",
+        *(f"{key}={value}" for key, value in env.items()),
+        str(resolve_binary()),
+        "--no-daemon",
+        "--ask-for-approval", "never",
+        "sandbox",
+        "-c", 'sandbox_mode="read-only"',
+        "--",
+        *argv,
+    )
+
+
+def run_arm(label, project, directory, checker, task=TASK):
     print(f"\n=== {label.upper()} ===", flush=True)
 
     before = scope_snapshot(project)
@@ -225,7 +242,7 @@ def run_arm(label, project, directory, checker):
     result = execute(
         project,
         PROFILE,
-        TASK,
+        task,
         HOME,
         directory,
         allow_inference=True,
@@ -257,7 +274,7 @@ def run_arm(label, project, directory, checker):
             verification = collect(
                 project,
                 "independent-tests",
-                (
+                verification_command(
                     sys.executable,
                     "-I", "-B", str(checker),
                 ),
@@ -318,7 +335,14 @@ def run_arm(label, project, directory, checker):
     return summary
 
 
-def main():
+def main(
+    *,
+    benchmark_id="bench-001",
+    source=SOURCE,
+    task=TASK,
+    checker_code=CHECKER,
+    order=("baseline", "treatment"),
+):
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
@@ -351,18 +375,18 @@ def main():
     base.mkdir(mode=0o700, exist_ok=True)
 
     run = Path(tempfile.mkdtemp(
-        prefix="bench-001-",
+        prefix=f"{benchmark_id}-",
         dir=base,
     ))
 
     baseline = run / "baseline"
     treatment = run / "treatment"
 
-    prepare_project(baseline)
-    prepare_project(treatment)
+    prepare_project(baseline, source)
+    prepare_project(treatment, source)
 
     checker = run / "verify.py"
-    checker.write_text(CHECKER)
+    checker.write_text(checker_code)
 
     deployment = deploy(treatment, apply=True)
 
@@ -380,9 +404,9 @@ def main():
         ROOT / "core/context/global.AGENTS.md"
     ).read_text()
 
-    print("=== BENCH-001 ===", flush=True)
+    print(f"=== {benchmark_id.upper()} ===", flush=True)
     print("Profile:", PROFILE, flush=True)
-    print("Order: baseline -> treatment", flush=True)
+    print("Order:", " -> ".join(order), flush=True)
     print("Maximum explicit sessions: 2", flush=True)
     print("Automatic retries: 0", flush=True)
     print("Local artifacts:", run, flush=True)
@@ -392,35 +416,49 @@ def main():
     try:
         config.write_text(active_config)
 
-        first = run_arm(
-            "baseline",
-            baseline,
-            run / "baseline-result",
-            checker,
-        )
+        results = {}
 
-        if first["process_status"] != "PROCESS_COMPLETED":
-            raise SystemExit(
-                "STOP: baseline process unsuccessful"
+        projects = {
+            "baseline": baseline,
+            "treatment": treatment,
+        }
+
+        for label in order:
+            if label == "treatment":
+                with policy.open("x") as stream:
+                    stream.write(policy_text)
+
+                policy_created = True
+
+            elif policy_created:
+                if policy.read_text() != policy_text:
+                    raise RuntimeError("Policy changed")
+
+                policy.unlink()
+                policy_created = False
+
+            result = run_arm(
+                label,
+                projects[label],
+                run / f"{label}-result",
+                checker,
+                task,
             )
 
-        with policy.open("x") as stream:
-            stream.write(policy_text)
+            results[label] = result
 
-        policy_created = True
+            if result["process_status"] != "PROCESS_COMPLETED":
+                raise SystemExit(
+                    f"STOP: {label} process unsuccessful"
+                )
 
-        second = run_arm(
-            "treatment",
-            treatment,
-            run / "treatment-result",
-            checker,
-        )
+        print("\\n=== BENCHMARK RESULT ===")
 
-        print("\n=== BENCHMARK RESULT ===")
-        print("Baseline PASS:", first["benchmark_pass"])
-        print("Treatment PASS:", second["benchmark_pass"])
-        print("Baseline seconds:", first["elapsed_seconds"])
-        print("Treatment seconds:", second["elapsed_seconds"])
+        for label in ("baseline", "treatment"):
+            result = results[label]
+            print(label, "PASS:", result["benchmark_pass"])
+            print(label, "seconds:", result["elapsed_seconds"])
+
         print("Artifacts:", run)
 
     finally:
