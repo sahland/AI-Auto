@@ -340,3 +340,81 @@ Snapshot checks are sequential, and record replacement does not guarantee
 directory-entry crash durability. Context uses Verified Project Memory with
 an explicit byte budget and applies its instruction inventory rules. Memory
 remains subordinate to authority and the approved contract.
+
+### Execute an approved task
+
+Run this from the AI-Auto checkout. The task must already exist. Record
+operator-owned phases such as `INSPECT` and `PLAN` before invoking the
+implementation phase. Use the revision returned by the preceding command.
+
+```sh
+task() { python3 -m aiauto task --project "$project" --id task-42 "$@"; }
+
+# Optional native implementation, when the next phase permits it.
+task execute --allow-inference --native-home /path/to/dedicated-home \
+  --scope . --term API --budget 4096
+
+# Inspect the implementation and record its phase before continuing.
+task resume --expect-revision N --complete IMPLEMENT
+
+# Run newly required checks and record the Quality Gate decision.
+task execute
+```
+
+The native adapter uses its existing workspace-write sandbox and isolated
+home. Use a dedicated home with a configured, authorized Codex runtime.
+The controller passes bounded project memory and applicable instructions as
+context. Read the returned `next_action` before continuing. A native exit
+code is execution evidence. The operator inspects the actual changes and
+declares completion. The controller does not retry a native launch or
+unconditionally advance an operator-owned phase. After an interruption or
+uncertain launch, inspect whether work and processes remain, then acknowledge
+that uncertainty explicitly with `task execute --reconcile EXECUTION_ID`.
+Reconciliation does not launch another process.
+
+At verification, the controller registers a fresh, uniquely bound attempt
+before executing an unregistered check. It reuses current passing evidence
+and stops on a failed, incomplete, interrupted, or stale latest attempt.
+Resolve the problem and register a fresh attempt explicitly using the manual
+workflow. Critical tasks stop with `obtain_independent_review` until a current
+review is registered. The operator establishes reviewer independence.
+The controller does not start a review model or accept implementation output
+as review evidence.
+
+Native execution attempts retain references to their artifact directories.
+The controller parses available usage, recording `measured`, `incomplete`,
+or `unavailable`. To link a separately collected rollout, including one from
+a failed implementation or a registered review, use
+`task execute --usage EXECUTION_ID_OR_REVIEW /path/to/rollout.jsonl`.
+Use the literal `review` for the current registered review. The operator
+establishes that a supplied rollout belongs to that session. These records
+do not affect acceptance.
+
+The smoke test uses a disposable project and a fake native adapter:
+
+```sh
+./experiments/unified_execution_smoke.py
+```
+
+Unified execution coordinates by the validated checkout directory's filesystem
+identity. Its shared records live under the local account's home at
+`.local/state/aiauto/native-execution`. Selecting a custom task store or
+using another path to the same checkout does not select another lock. The
+controller acquires the task store lock first, then the nonblocking checkout
+lock, then a nonblocking memory lock if context is needed. A busy checkout
+returns a blocker. Separate checkout identities can execute concurrently.
+
+The controller records checkout ownership before launch and holds it through
+managed cleanup and durable task outcome recording. An interrupted or uncertain
+execution leaves a shared marker. Inspect the checkout and any remaining
+processes, then reconcile the execution ID from its owning task store. This
+also applies when the controller stopped before writing the task's launch
+record. A known outcome clears the marker only after recording the result.
+The operator must keep these state directories intact and under local control.
+
+During native process creation and cleanup, SIGINT, SIGTERM, and SIGHUP record
+cancellation without unwinding ownership. The adapter polls the same child,
+terminates its process group, and reaps the direct child before restoring
+handlers. This coordinates participating AI-Auto invocations for the same
+local account. External agents, SIGKILL, host failure, and independently
+detached processes remain outside the guarantee.

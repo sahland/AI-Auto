@@ -22,6 +22,14 @@ from core.quality.receipt import (
 )
 
 
+EXECUTION_STATUSES = {
+    "STARTED", "PROCESS_COMPLETED", "PROCESS_FAILED", "TIMEOUT",
+    "INTERRUPTED", "ERROR", "RECONCILED",
+}
+UNCERTAIN = {"STARTED", "INTERRUPTED", "ERROR"}
+EXECUTION_FIELDS = {"id", "directory", "status", "exit_code", "usage"}
+OPTIONAL_FIELDS = {"execution", "review_usage"}
+
 OUTCOMES = {"ACCEPTED": 0, "FAILED": 1, "PARTIAL": 2, "BLOCKED": 2}
 FIELDS = {
     "schema_version", "id", "project", "root_identity", "task_id",
@@ -46,7 +54,7 @@ def load_state(location):
 
 def validate_state(state, binding, current, contract):
     if (
-        state.keys() != FIELDS
+        not FIELDS <= state.keys() <= FIELDS | OPTIONAL_FIELDS
         or type(state["schema_version"]) is not int or state["schema_version"] != 2
         or any(state[key] != value for key, value in binding.items())
         or state["contract_digest"] != contract.digest
@@ -68,7 +76,7 @@ def validate_state(state, binding, current, contract):
     for attempt in state["attempts"]:
         if (
             not isinstance(attempt, dict)
-            or attempt.keys() != {"check_id", "receipt", "registered_at", "attempt_id"}
+            or attempt.keys() - {"result"} != {"check_id", "receipt", "registered_at", "attempt_id"}
             or not isinstance(attempt["check_id"], str)
             or attempt["check_id"] not in contract.checks
             or not absolute_path(attempt["receipt"])
@@ -78,6 +86,14 @@ def validate_state(state, binding, current, contract):
             or attempt["attempt_id"] in identities
         ):
             raise ValueError("Invalid registered attempt")
+        if "result" in attempt:
+            result = attempt["result"]
+            if (not isinstance(result, dict) or result.keys() != {"status", "exit_code", "reason"}
+                    or result["status"] not in ("STARTED", "PASS", "FAIL", "INCOMPLETE",
+                                                "INTERRUPTED", "ERROR")
+                    or (result["exit_code"] is not None and type(result["exit_code"]) is not int)
+                    or not nonempty(result["reason"])):
+                raise ValueError("Invalid verification checkpoint")
         paths.add(attempt["receipt"])
         identities.add(attempt["attempt_id"])
     last = state["last_decision"]
@@ -88,12 +104,25 @@ def validate_state(state, binding, current, contract):
         or not valid_state(last["state_id"])
     ):
         raise ValueError("Invalid recorded decision")
+    execution = state.get("execution")
+    if "execution" in state and (
+        not isinstance(execution, dict) or execution.keys() != EXECUTION_FIELDS
+        or not nonempty(execution["id"]) or not absolute_path(execution["directory"])
+        or not isinstance(execution["status"], str) or execution["status"] not in EXECUTION_STATUSES
+        or (execution["exit_code"] is not None and type(execution["exit_code"]) is not int)
+        or not isinstance(execution["usage"], dict)
+    ):
+        raise ValueError("Invalid implementation checkpoint")
+    if "review_usage" in state and not isinstance(state["review_usage"], dict):
+        raise ValueError("Invalid review usage")
     return progress(contract.selected_route, tuple(state["completed"]))
 
 
 def assess(state, current, contract, phase):
     latest = {entry["check_id"]: entry for entry in state["attempts"]}
     blockers = list(state["blockers"])
+    if state.get("execution", {}).get("status") in UNCERTAIN:
+        blockers.append("Implementation execution requires reconciliation")
     evidence = []
     check_status = {}
     for check in contract.checks:
@@ -125,7 +154,9 @@ def assess(state, current, contract, phase):
     )
     result = {"outcome": decision.outcome, "reasons": list(decision.reasons),
               "state_id": current.state_id}
-    if state["blockers"]:
+    if state.get("execution", {}).get("status") in UNCERTAIN:
+        action = "reconcile_implementation"
+    elif state["blockers"]:
         action = "resolve_blockers"
     elif phase.next_phase and phase.next_phase not in ("VERIFY", "REVIEW"):
         action = f"complete:{phase.next_phase}"
@@ -158,23 +189,31 @@ def reference(path, current, *, absent=False):
         return str(item.path)
 
 
+def register_attempt(state, current, contract, phase, check, receipt):
+    if check not in contract.checks or "VERIFY" not in (*phase.completed, phase.next_phase):
+        raise ValueError("Attempt must be an approved check at or after VERIFY")
+    path = reference(receipt, current, absent=True)
+    if any(item["receipt"] == path for item in state["attempts"]):
+        raise ValueError("Use a new receipt path for each attempt")
+    entry = {
+        "check_id": check, "receipt": path,
+        "attempt_id": attempt_identity(uuid4().hex, current, contract, check),
+        "registered_at": datetime.now(timezone.utc).isoformat(),
+    }
+    state["attempts"].append(entry)
+    state["last_decision"] = None
+    return entry
+
+
 def update(args, state, current, contract, phase):
     if args.complete is not None:
+        if state.get("execution", {}).get("status") in UNCERTAIN:
+            raise ValueError("Reconcile implementation before recording phase progress")
         if phase.next_phase != args.complete:
             raise ValueError("Only the next protocol phase can be recorded")
         state["completed"].append(args.complete)
     elif args.attempt is not None:
-        check, receipt = args.attempt
-        if check not in contract.checks or "VERIFY" not in (*phase.completed, phase.next_phase):
-            raise ValueError("Attempt must be an approved check at or after VERIFY")
-        path = reference(receipt, current, absent=True)
-        if any(item["receipt"] == path for item in state["attempts"]):
-            raise ValueError("Use a new receipt path for each attempt")
-        state["attempts"].append({
-            "check_id": check, "receipt": path,
-            "attempt_id": attempt_identity(uuid4().hex, current, contract, check),
-            "registered_at": datetime.now(timezone.utc).isoformat(),
-        })
+        register_attempt(state, current, contract, phase, *args.attempt)
     elif args.review is not None:
         if not contract.selected_route.independent_review or (
             "REVIEW" not in (*phase.completed, phase.next_phase)
@@ -183,6 +222,7 @@ def update(args, state, current, contract, phase):
         path = reference(args.review, current)
         load_review(path, current, contract)
         state["review"] = path
+        state.pop("review_usage", None)
     else:
         path = reference(args.history, current)
         if path in state["history"]:
@@ -236,6 +276,11 @@ def run(args, current, project, store):
         if workspace_snapshot(current.root) != current:
             raise ValueError("Project state changed during task operation")
 
+    if action == "execute":
+        from adapters.codex.task_execution import execute_task
+
+        return execute_task(args, state, current, project, contract, store)
+
     if action == "context":
         result, code = task_context(args, project)
         fresh()
@@ -271,11 +316,15 @@ def run(args, current, project, store):
         fresh()
         lock.verify(lock_stream)
 
+    return summary(state, decision, checks), OUTCOMES[decision["outcome"]] if action == "finalize" else 0
+
+
+def summary(state, decision, checks):
     return {
         **state, "assessment": decision, "checks": checks,
         "finalized": decision == state["last_decision"],
         "history_complete": False, "phase_completion": "declared",
-    }, OUTCOMES[decision["outcome"]] if action == "finalize" else 0
+    }
 
 
 def task_command(args):
@@ -323,3 +372,16 @@ def add_task_command(commands, singleton):
     finalize.add_argument("--expect-revision", required=True, type=int)
     finalize.add_argument("--blocker", action="append", default=[])
     finalize.add_argument("--recovery-exhausted", action="store_true")
+
+
+    execute = actions.add_parser("execute", allow_abbrev=False)
+    execute.add_argument("--allow-inference", action=singleton, nargs=0, const=True)
+    execute.add_argument("--native-home", type=Path, action=singleton)
+    execute.add_argument("--reconcile", action=singleton, metavar="EXECUTION_ID")
+    execute.add_argument("--usage", nargs=2, action=singleton, metavar=("EXECUTION_ID_OR_REVIEW", "ROLLOUT"))
+    execute.add_argument("--memory-store", type=Path, action=singleton)
+    execute.add_argument("--scope", default=".")
+    execute.add_argument("--term", action="append", default=[])
+    execute.add_argument("--instruction", action="append", default=[])
+    execute.add_argument("--budget", type=int, default=4096)
+    execute.set_defaults(memory_action="retrieve", tag=[])

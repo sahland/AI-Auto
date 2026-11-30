@@ -18,6 +18,7 @@ class AcceptanceContract:
     digest: str
     selected_route: Route
     checks: dict[str, tuple[str, ...]]
+    scope: str
 
 
 def load_contract(path, workspace):
@@ -56,6 +57,7 @@ def load_contract(path, workspace):
         data["project"], data["task_id"],
         hashlib.sha256(canonical.encode("ascii")).hexdigest(),
         selected, {key: tuple(data["checks"][key]) for key in sorted(data["checks"])},
+        data["scope"],
     )
 
 

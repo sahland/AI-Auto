@@ -288,3 +288,276 @@ class TaskTests(unittest.TestCase):
         status = self.task("resume")
         self.assertEqual(status["revision"], 1)
         self.assertEqual(status["next_action"], "complete:INSPECT")
+
+
+class TaskExecutionTests(unittest.TestCase):
+    setUp = TaskTests.setUp
+    make_project = staticmethod(TaskTests.make_project)
+    cli = TaskTests.cli
+    task_args = TaskTests.task_args
+    task = TaskTests.task
+    start = TaskTests.start
+    update = TaskTests.update
+
+    def prepare(self, *, critical=False, failing_check=False):
+        data = json.loads(self.contract.read_bytes())
+        if critical:
+            data.update(risk="critical", independent_review=True,
+                        phases=["INSPECT", "PLAN", "IMPLEMENT", "VERIFY", "REVIEW"])
+        if failing_check:
+            data["checks"]["tests"] = [sys.executable, "-c", "raise SystemExit(7)"]
+        self.contract.write_text(json.dumps(data))
+        self.start()
+        revision = 1
+        for phase in (("INSPECT", "PLAN") if critical else ("INSPECT",)):
+            self.update(revision, "--complete", phase)
+            revision += 1
+        return revision
+
+    def execute(self, *args, launch=None):
+        import aiauto
+        from adapters.codex import execution, task_execution
+
+        if launch is None:
+            launch = AssertionError("Unexpected native execution")
+        output = io.BytesIO()
+        with (patch.object(sys, "argv", ["aiauto", *self.task_args("execute", *args)]),
+              patch.object(task_execution, "coordination_root", return_value=self.base / "coordination"),
+              patch.object(execution, "execute", side_effect=launch) as adapter,
+              patch("sys.stdout") as stdout):
+            stdout.buffer = output
+            code = aiauto.main()
+        return code, json.loads(output.getvalue()), adapter.call_count
+
+    def fake(self, root, profile, prompt, home, path, *, allow_inference, status="PROCESS_COMPLETED"):
+        from adapters.codex.execution import NativeResult
+
+        self.assertTrue(allow_inference)
+        self.assertIn("Synthetic API", prompt)
+        self.assertNotEqual(profile, "independent_review")
+        path.mkdir(mode=0o700)
+        events, diagnostics, final = (path / name for name in
+                                      ("events.jsonl", "stderr.log", "final-message.txt"))
+        for file in (events, diagnostics, final):
+            file.touch()
+        return NativeResult(status, 0 if status == "PROCESS_COMPLETED" else 7,
+                            0.1, events, diagnostics, final)
+
+    def launch(self, fake=None, *options):
+        home = self.base / "dedicated"
+        (home / ".codex").mkdir(parents=True, exist_ok=True)
+        return self.execute("--allow-inference", "--native-home", home, *options,
+                            launch=fake or self.fake)
+
+    def test_execute_successful_lifecycle(self):
+        self.prepare()
+        memory = ("memory", "--project", self.project, "--store", self.memory_store)
+        candidate = json.loads(self.cli(*memory, "candidate", "api", "--scope", ".",
+                                       "--source", "api.txt", "--category", "invariant",
+                                       "--statement", "Stable API"))
+        self.cli(*memory, "approve", "api", "--approved-by", "developer",
+                 "--expect", candidate["candidate_sha256"])
+        (self.project / "AGENTS.md").write_text("Preserve the API")
+
+        def fake(*args, **kwargs):
+            self.assertIn("Stable API", args[2])
+            self.assertIn("Preserve the API", args[2])
+            self.source.write_text("Implemented API")
+            return self.fake(*args, **kwargs)
+
+        code, launched, calls = self.launch(fake, "--memory-store", self.memory_store,
+                                           "--term", "API", "--budget", 512)
+        self.assertEqual((code, calls), (2, 1))
+        self.assertEqual(launched["completed"], ["INSPECT"])
+        self.assertEqual(launched["execution"]["usage"]["status"], "unavailable")
+        self.assertEqual(self.launch()[2], 0)
+        code, reconciled, calls = self.execute("--usage", launched["execution"]["id"],
+                                               launched["history"][0])
+        self.assertEqual((code, calls), (0, 0))
+        self.update(reconciled["revision"], "--complete", "IMPLEMENT")
+        code, final, calls = self.execute()
+        self.assertEqual((code, calls), (0, 0))
+        self.assertEqual(final["last_decision"]["outcome"], "ACCEPTED")
+        self.assertEqual(final["completed"], ["INSPECT", "IMPLEMENT", "VERIFY"])
+        attempt = final["attempts"][0]
+        receipt = json.loads(Path(attempt["receipt"]).read_bytes())
+        self.assertEqual(receipt["attempt_id"], attempt["attempt_id"])
+        self.assertEqual(self.execute()[1]["revision"], final["revision"])
+        self.source.write_text("Later edit")
+        code, stale, _ = self.execute()
+        self.assertEqual(code, 2)
+        self.assertEqual(stale["checks"]["tests"], "stale_state")
+        self.assertEqual(len(stale["attempts"]), 1)
+
+    def test_execute_critical_requests_distinct_review(self):
+        revision = self.prepare(critical=True)
+        self.update(revision, "--complete", "IMPLEMENT")
+        code, pending, calls = self.execute()
+        self.assertEqual((code, calls), (2, 0))
+        self.assertEqual(pending["next_action"], "obtain_independent_review")
+        self.assertEqual(pending["last_decision"]["outcome"], "PARTIAL")
+        review = self.base / "review.json"
+        review.write_text(json.dumps({
+            "schema_version": 1, "task_id": "task-1", "project": str(self.project),
+            "contract_digest": pending["contract_digest"], "reviewer_id": "reviewer",
+            "status": "PASS", "reference": "independent synthetic fixture",
+            "state_id": pending["assessment"]["state_id"],
+        }))
+        updated = self.update(pending["revision"], "--review", review)
+        rollout = self.base / "rollout.jsonl"
+        from test_telemetry import response, snapshot
+        rollout.write_text(response() + "\n" + snapshot() + "\n")
+        code, linked, _ = self.execute("--usage", "review", rollout)
+        self.assertEqual(code, 0)
+        self.assertGreater(linked["revision"], updated["revision"])
+        self.assertEqual(linked["review_usage"]["status"], "measured")
+        code, final, calls = self.execute()
+        self.assertEqual((code, calls), (0, 0))
+        self.assertIn("REVIEW", final["completed"])
+
+    def test_execute_requires_inference_consent(self):
+        revision = self.prepare()
+        code, result, calls = self.execute()
+        self.assertEqual((code, calls), (2, 0))
+        self.assertEqual(result["revision"], revision)
+        self.assertEqual(result["next_action"], "authorize_inference_or_implement_manually")
+
+    def test_execute_does_not_retry_failed_implementation_or_verification(self):
+        self.prepare(failing_check=True)
+        code, result, calls = self.launch(
+            lambda *args, **kwargs: self.fake(*args, **kwargs, status="PROCESS_FAILED"),
+        )
+        self.assertEqual((code, calls), (2, 1))
+        self.assertEqual(result["execution"]["exit_code"], 7)
+        self.assertEqual(self.launch()[2], 0)
+        # Simulate the operator resolving the implementation failure manually.
+        self.update(result["revision"], "--complete", "IMPLEMENT")
+        code, failed, calls = self.execute()
+        self.assertEqual((code, calls), (2, 0))
+        self.assertEqual(failed["checks"]["tests"], "check_failed")
+        self.assertEqual(failed["attempts"][0]["result"]["exit_code"], 7)
+        self.assertEqual(len(self.execute()[1]["attempts"]), 1)
+
+    def test_execute_interruption_requires_reconciliation(self):
+        self.prepare()
+
+        def interrupted(*args, **kwargs):
+            self.fake(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        code, stopped, calls = self.launch(interrupted)
+        self.assertEqual((code, calls), (2, 1))
+        self.assertEqual(stopped["execution"]["status"], "INTERRUPTED")
+        self.assertTrue(Path(stopped["history"][0]).exists())
+        self.assertEqual(self.launch()[1]["next_action"], "reconcile_implementation")
+        self.update(stopped["revision"], "--complete", "IMPLEMENT", code=2)
+        _, reconciled, _ = self.execute("--reconcile", stopped["execution"]["id"])
+        self.assertEqual(reconciled["execution"]["status"], "RECONCILED")
+        self.assertEqual(self.launch()[2], 0)
+        self.update(reconciled["revision"], "--complete", "IMPLEMENT")
+        self.assertEqual(self.execute()[0], 0)
+
+    def alternate_store(self, name, project=None):
+        project = project or self.project
+        contract = self.contract
+        if project.resolve() != self.project:
+            contract = self.base / (name + "-contract.json")
+            data = json.loads(self.contract.read_bytes())
+            contract.write_text(json.dumps(data | {"project": str(project)}))
+        store = self.base / name
+        prefix = ["task", "--project", str(project), "--store", str(store), "--id", "task-1"]
+        self.cli(*prefix, "start", "--contract", contract, "--implementer-id", "worker")
+        self.cli(*prefix, "resume", "--expect-revision", 1, "--complete", "INSPECT")
+        return prefix
+
+    def concurrent_execution(self, prefix, name):
+        script = """
+import sys, time
+from pathlib import Path
+from unittest.mock import patch
+import aiauto
+from adapters.codex import execution, task_execution
+
+coordination, entered, release = map(Path, sys.argv[1:4])
+del sys.argv[1:4]
+
+def fake(root, profile, prompt, home, path, *, allow_inference):
+    path.mkdir()
+    entered.touch()
+    deadline = time.monotonic() + 12
+    while release.name != "none" and not release.exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("fixture barrier timed out")
+        time.sleep(0.02)
+    return execution.NativeResult("PROCESS_COMPLETED", 0, 0.1, path / "events.jsonl",
+                                  path / "stderr.log", path / "final-message.txt")
+
+with (patch.object(task_execution, "coordination_root", return_value=coordination),
+      patch.object(execution, "execute", side_effect=fake)):
+    raise SystemExit(aiauto.main())
+"""
+        home = self.base / "dedicated"
+        (home / ".codex").mkdir(parents=True, exist_ok=True)
+        return subprocess.Popen([
+            sys.executable, "-c", script, str(self.base / "coordination"),
+            str(self.base / (name + "-entered")),
+            str(self.base / ("release" if name == "first" else "none")),
+            *prefix, "execute", "--allow-inference", "--native-home", str(home),
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_execute_coordinates_stores_and_allows_unrelated_checkout(self):
+        self.prepare()
+        alias = self.base / "alias"
+        alias.symlink_to(self.project, target_is_directory=True)
+        second = self.alternate_store("second", alias)
+        other = self.base / "other-project"
+        self.make_project(other)
+        independent = self.alternate_store("independent", other)
+        with self.concurrent_execution(self.task_args(), "first") as first:
+            try:
+                deadline = time.monotonic() + 6
+                while not (self.base / "first-entered").exists() and first.poll() is None:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((self.base / "first-entered").exists())
+                with self.concurrent_execution(second, "second") as blocked:
+                    out, error = blocked.communicate(timeout=6)
+                    self.assertEqual(blocked.returncode, 2, error)
+                    self.assertEqual(json.loads(out)["outcome"], "BLOCKED")
+                    self.assertFalse((self.base / "second-entered").exists())
+                with self.concurrent_execution(independent, "other") as unrelated:
+                    out, error = unrelated.communicate(timeout=6)
+                    self.assertEqual(unrelated.returncode, 2, error)
+                    self.assertEqual(json.loads(out)["execution"]["status"], "PROCESS_COMPLETED")
+                    self.assertIsNone(first.poll())
+            finally:
+                (self.base / "release").touch()
+                out, error = first.communicate(timeout=6)
+            self.assertEqual(first.returncode, 2, error)
+            self.assertEqual(json.loads(out)["execution"]["status"], "PROCESS_COMPLETED")
+
+    def test_execute_shared_uncertainty_requires_owning_store_reconciliation(self):
+        self.prepare()
+        second = self.alternate_store("second")
+        _, interrupted, _ = self.launch(KeyboardInterrupt)
+        execution_id = interrupted["execution"]["id"]
+        with self.concurrent_execution(second, "second") as blocked:
+            out, error = blocked.communicate(timeout=6)
+            self.assertEqual(blocked.returncode, 2, error)
+            self.assertIn(execution_id, json.loads(out)["reason"])
+            self.assertFalse((self.base / "second-entered").exists())
+        original_store = self.store
+        self.store = self.base / "second"
+        try:
+            code, denied, _ = self.execute("--reconcile", execution_id)
+            self.assertEqual(code, 2)
+            self.assertIn("another task store", denied["reason"])
+        finally:
+            self.store = original_store
+        _, repaired, _ = self.execute("--reconcile", execution_id)
+        self.assertEqual(repaired["execution"]["status"], "RECONCILED")
+        with self.concurrent_execution(second, "second") as allowed:
+            out, error = allowed.communicate(timeout=6)
+            self.assertEqual(allowed.returncode, 2, error)
+            self.assertEqual(json.loads(out)["execution"]["status"], "PROCESS_COMPLETED")

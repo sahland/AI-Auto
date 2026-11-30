@@ -1,7 +1,12 @@
+import os
+import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 
 from pathlib import Path
+from unittest.mock import patch
 
 from adapters.codex.execution import (
     build_command,
@@ -96,6 +101,64 @@ class NativeExecutionTests(unittest.TestCase):
             )
 
             self.assertNotIn("OPENAI_API_KEY", env)
+
+    def test_signal_after_real_process_creation_reaps_child_and_restores_handlers(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                home = root / "dedicated"
+                (home / ".codex").mkdir(parents=True)
+                project = root / "project"
+                project.mkdir()
+                subprocess.run(["git", "init", "-q", str(project)], check=True)
+                children = []
+                popen = subprocess.Popen
+                killpg = os.killpg
+                previous = {item: signal.getsignal(item)
+                            for item in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+                def spawn(*args, **kwargs):
+                    child = popen(*args, **kwargs)
+                    if kwargs.get("start_new_session"):
+                        children.append(child)
+                        # Deliver the signal after the OS child exists and before
+                        # its handle is assigned in the real native adapter.
+                        signal.raise_signal(sig)
+                    return child
+
+                def cleanup(pid, signum):
+                    if children and pid == children[0].pid:
+                        signal.raise_signal(signal.SIGTERM)
+                    return killpg(pid, signum)
+
+                with (patch("adapters.codex.execution.resolve_binary", return_value=sys.executable),
+                      patch("adapters.codex.execution.build_command",
+                            return_value=[sys.executable, "-c", "import time; time.sleep(60)"]),
+                      patch("adapters.codex.execution.subprocess.Popen", side_effect=spawn),
+                      patch("adapters.codex.execution.os.killpg", side_effect=cleanup)):
+                    with self.assertRaises(KeyboardInterrupt):
+                        execute(project, "balanced", "Synthetic", home, root / "run",
+                                allow_inference=True)
+                self.assertEqual(len(children), 1)
+                self.assertEqual(children[0].returncode, -signal.SIGKILL)
+                for item, handler in previous.items():
+                    self.assertEqual(signal.getsignal(item), handler)
+
+    def test_native_timeout_terminates_and_reaps_local_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "dedicated"
+            (home / ".codex").mkdir(parents=True)
+            project = root / "project"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            with (patch("adapters.codex.execution.resolve_binary", return_value=sys.executable),
+                  patch("adapters.codex.execution.build_command",
+                        return_value=[sys.executable, "-c", "import time; time.sleep(60)"])):
+                result = execute(project, "balanced", "Synthetic", home, root / "run",
+                                 allow_inference=True, timeout=1)
+            self.assertEqual(result.status, "TIMEOUT")
+            self.assertEqual(result.exit_code, -signal.SIGKILL)
 
 
 if __name__ == "__main__":

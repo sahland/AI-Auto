@@ -182,6 +182,24 @@ def analyze(lines):
     )
 
 
+def analyze_stream(stream):
+    size = os.fstat(stream.fileno()).st_size
+
+    if size > MAX_BYTES:
+        raise ValueError("Rollout exceeds size limit")
+
+    def snapshot_lines():
+        remaining = size
+        while remaining > 0:
+            line = stream.readline(remaining)
+            if not line:
+                break
+            remaining -= len(line)
+            yield line
+
+    return analyze(snapshot_lines())
+
+
 def analyze_file(path):
     path = Path(path)
 
@@ -189,24 +207,7 @@ def analyze_file(path):
         raise ValueError("Invalid rollout file")
 
     with path.open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-
-        if size > MAX_BYTES:
-            raise ValueError("Rollout exceeds size limit")
-
-        def snapshot_lines():
-            remaining = size
-
-            while remaining > 0:
-                line = stream.readline(remaining)
-
-                if not line:
-                    break
-
-                remaining -= len(line)
-                yield line
-
-        return analyze(snapshot_lines())
+        return analyze_stream(stream)
 
 
 def latest_rollout():

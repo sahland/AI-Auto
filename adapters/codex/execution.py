@@ -136,51 +136,66 @@ def execute(
     status = "PROCESS_FAILED"
     code = None
 
-    def terminate_group(process):
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    pending = None
 
-        process.wait()
+    def cancel(signum, frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum
 
-    with (
-        events.open("xb") as stdout,
-        diagnostics.open("xb") as stderr,
-    ):
-        events.chmod(0o600)
-        diagnostics.chmod(0o600)
-
-        process = subprocess.Popen(
-            command,
-            cwd=root,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-            shell=False,
-        )
-
-        try:
-            process.communicate(
-                prompt.encode("utf-8"),
-                timeout=timeout,
-            )
-
-            code = process.returncode
-
-            if code == 0:
-                status = "PROCESS_COMPLETED"
-
-        except subprocess.TimeoutExpired:
-            terminate_group(process)
-            code = process.returncode
-            status = "TIMEOUT"
-
-        except BaseException:
-            terminate_group(process)
-            raise
+    # Defer handled signals during spawn and cleanup. The child inherits
+    # neither a blocked signal mask nor the parent's Python handlers.
+    previous = {}
+    process = None
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.signal(signum, cancel)
+        with (
+            events.open("xb") as stdout,
+            diagnostics.open("xb") as stderr,
+        ):
+            events.chmod(0o600)
+            diagnostics.chmod(0o600)
+            try:
+                if pending is not None:
+                    raise KeyboardInterrupt
+                process = subprocess.Popen(
+                    command, cwd=root, env=env, stdin=subprocess.PIPE,
+                    stdout=stdout, stderr=stderr, start_new_session=True, shell=False,
+                )
+                deadline = time.monotonic() + timeout
+                data = prompt.encode("utf-8")
+                while pending is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        status = "TIMEOUT"
+                        break
+                    try:
+                        process.communicate(data, timeout=min(remaining, 0.1))
+                    except subprocess.TimeoutExpired:
+                        # Poll the same child. communicate retains its pending input.
+                        data = None
+                        continue
+                    code = process.returncode
+                    if code == 0:
+                        status = "PROCESS_COMPLETED"
+                    break
+            finally:
+                if process is not None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+                    if process.stdin is not None:
+                        process.stdin.close()
+                    if status == "TIMEOUT":
+                        code = process.returncode
+            if pending is not None:
+                raise KeyboardInterrupt
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
     return NativeResult(
         status=status,
