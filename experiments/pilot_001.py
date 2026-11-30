@@ -137,7 +137,10 @@ def rollouts():
     )
 
 
-def execute_arm(label, project, run, canary, context):
+def execute_arm(
+    label, project, run, canary, context,
+    model="gpt-6.2-sol",
+):
     binary = resolve_binary()
     config = CODEX_HOME / "config.toml"
 
@@ -263,7 +266,7 @@ printf 'Worker permissions: PASS\n'
             "exec",
             "--strict-config",
             "--cd", str(project),
-            "--model", "gpt-6.2-sol",
+            "--model", model,
             "-c", 'model_reasoning_effort="low"',
             "--json",
             "--color", "never",
@@ -345,6 +348,8 @@ printf 'Worker permissions: PASS\n'
 
     summary = {
         "arm": label,
+        "requested_model": model,
+        "requested_reasoning": "low",
         "execution_seconds": elapsed,
         "turn_completed": completed,
         "external_permission_preflight": True,
@@ -412,14 +417,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--allow-inference", action="store_true")
     parser.add_argument("--output-economy", action="store_true")
+    parser.add_argument("--compare-models", action="store_true")
     args = parser.parse_args()
+
+    if args.output_economy and args.compare_models:
+        parser.error("Experimental modes are mutually exclusive")
 
     if not args.allow_inference:
         raise SystemExit("Explicit inference consent required")
 
     run = Path(tempfile.mkdtemp(
         prefix=(
-            "swiftly-economy-"
+            "swiftly-model-routing-"
+            if args.compare_models
+            else "swiftly-economy-"
             if args.output_economy
             else "swiftly-comparison-"
         ),
@@ -469,7 +480,9 @@ def main():
     )
 
     experiment = (
-        "PILOT-002" if args.output_economy else "PILOT-001"
+        "PILOT-003" if args.compare_models
+        else "PILOT-002" if args.output_economy
+        else "PILOT-001"
     )
 
     if args.output_economy:
@@ -480,13 +493,28 @@ def main():
     print("Experiment:", experiment, flush=True)
     print(
         "Treatment:",
-        "output economy" if args.output_economy
+        "Terra Low, no additional context"
+        if args.compare_models
+        else "output economy" if args.output_economy
         else "targeted context map",
         flush=True,
     )
 
-    execute_arm("baseline", baseline, run, canary, "")
-    execute_arm("treatment", treatment, run, canary, context)
+    if args.compare_models:
+        print("Model comparison: Sol Low vs Terra Low", flush=True)
+
+        execute_arm(
+            "baseline", baseline, run, canary, "",
+            model="gpt-6.2-sol",
+        )
+
+        execute_arm(
+            "treatment", treatment, run, canary, "",
+            model="gpt-6.1-terra",
+        )
+    else:
+        execute_arm("baseline", baseline, run, canary, "")
+        execute_arm("treatment", treatment, run, canary, context)
 
     results = {}
 
