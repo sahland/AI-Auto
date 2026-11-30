@@ -265,3 +265,78 @@ rename. The final identity check and rename are separate filesystem operations.
 The file is synced before rename, and the directory entry has no crash-durability
 guarantee. Memory is contextual data subordinate to runtime permissions,
 developer authorization, applicable instructions, and approved task requirements.
+
+## Durable task lifecycle
+
+Use a developer-approved acceptance contract whose `task_id` matches `--id`.
+Task records default to `~/.local/state/aiauto/tasks`. A custom `--store` must
+be outside the project. Use the latest returned revision for each update.
+The following example assumes an ordinary bounded contract with an approved
+`unit-tests` check and the exact executable and arguments shown.
+
+```sh
+project=$(pwd -P)
+contract=/path/to/developer-approved-contract.json
+approved_python=/absolute/path/to/python3
+artifacts=$(mktemp -d)
+task() { python3 -m aiauto task --project "$project" --id task-42 "$@"; }
+
+task start --contract "$contract" --implementer-id worker
+task context --scope . --term API --budget 4096
+task resume --expect-revision 1 --complete INSPECT
+task resume --expect-revision 2 --complete IMPLEMENT
+registration=$(task resume --expect-revision 3 --attempt unit-tests "$artifacts/tests.json")
+attempt_id=$(printf '%s\n' "$registration" | python3 -c   'import json, sys; print(json.load(sys.stdin)["attempts"][-1]["attempt_id"])')
+
+python3 -m aiauto_check --project "$project" --contract "$contract" \
+  --check-id unit-tests --attempt-id "$attempt_id" \
+  --log "$artifacts/tests.log" --receipt "$artifacts/tests.json" \
+  -- "$approved_python" -m unittest discover -s tests -q
+
+task resume
+task resume --expect-revision 4 --complete VERIFY
+task finalize --expect-revision 5
+task status
+```
+
+Record phases only after the work is done. Phase completion is a declaration.
+`resume` without an update only reports the next action. Register each check
+attempt with a fresh external receipt path before running it. The latest
+registered attempt controls each check, including when its receipt is missing,
+invalid, failed, interrupted, or stale. Pass the registered `attempt_id` to the
+collector. The identity binds the project, task, contract and check. A receipt
+from another attempt cannot satisfy the latest one, regardless of execution
+order or where it is copied. Standalone receipts remain usable for standalone
+verification. Task state from the earlier draft must be recreated. Recover
+explicitly with a new registered attempt and fresh artifacts. Unregistered
+execution is unknown. The binding assumes trusted operators and provides no
+authentication.
+
+Run the disposable CLI smoke test from the checkout:
+
+```sh
+./experiments/task_lifecycle_smoke.py
+```
+
+For critical work, obtain a bound independent review and register it with
+`resume --review FILE --expect-revision N`. The gate still requires the
+critical phase sequence. Use `resume --history FILE --expect-revision N` to
+link external execution records such as native events or telemetry. These
+references are operator-supplied history. They do not satisfy checks or show
+that the history is complete. Run native execution and telemetry analysis
+separately when authorized. Task commands never start model inference, run
+verification commands, or expand permissions.
+
+`finalize` evaluates the existing gate and records its decision for the current
+state. The `assessment` is the live gate result. `last_decision` is historical
+when `finalized` is false. `status` and `resume` revalidate against current
+project state. A changed contract blocks use of its task record. Supply any
+unresolved blockers on each finalization with `--blocker`.
+
+The task store uses locked revision updates and descriptor-relative atomic
+record replacement. An interruption before replacement preserves the earlier
+revision. Use a quiescent workspace and developer-controlled artifact paths.
+Snapshot checks are sequential, and record replacement does not guarantee
+directory-entry crash durability. Context uses Verified Project Memory with
+an explicit byte budget and applies its instruction inventory rules. Memory
+remains subordinate to authority and the approved contract.

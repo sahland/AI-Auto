@@ -104,7 +104,7 @@ class SourceChanged(ValueError):
 
 
 @contextmanager
-def store_directory(path, project, *, create):
+def store_directory(path, project, *, create, nonblocking=False):
     excluded = tuple(project["root_identity"])
     namespace = hashlib.sha256(encode(project)).hexdigest()
     path = artifact_path(path) / namespace
@@ -123,7 +123,7 @@ def store_directory(path, project, *, create):
         except FileExistsError:
             pass
         with lock.open(verify_on_close=False) as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+            fcntl.flock(stream, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
             lock.verify(stream)
             yield lock, stream
 

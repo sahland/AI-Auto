@@ -13,6 +13,7 @@ from pathlib import Path
 from core.context.memory import add_memory_command, memory_command
 from core.routing.router import TaskAssessment, route
 from core.execution.protocol import required_phases
+from core.execution.task import add_task_command, task_command
 from aiauto_check import SetOnce
 from core.quality.contract import load_contract, load_review
 from core.quality.fingerprint import workspace_snapshot
@@ -265,6 +266,7 @@ def main():
 
     commands.add_parser("doctor")
     add_memory_command(commands)
+    add_task_command(commands, SetOnce)
 
     validation = commands.add_parser("validate")
     validation.add_argument(
@@ -333,6 +335,9 @@ def main():
 
     if args.command in {"evidence", "gate"}:
         return evidence_handoff(args)
+
+    if args.command == "task":
+        return task_command(args)
 
     if args.command == "memory":
         return memory_command(args)

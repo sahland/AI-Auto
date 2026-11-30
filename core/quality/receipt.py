@@ -44,11 +44,32 @@ class Receipt:
     fingerprint_version: int
     log_identity: tuple[int, int, int]
     contract_digest: str | None = None
+    attempt_id: str | None = None
+
+
+def attempt_identity(nonce, current, contract, check_id):
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        raise ValueError("Invalid attempt nonce")
+    binding = (nonce, str(current.root), current.root_identity,
+               contract.task_id, contract.digest, check_id)
+    digest = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode("ascii"))
+    return f"{nonce}.{digest.hexdigest()}"
+
+
+def matches_attempt(value, current, contract, check_id):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", value) is not None
+        and value == attempt_identity(value.split(".")[0], current, contract, check_id)
+    )
 
 
 def write_receipt(destination, receipt):
+    data = asdict(receipt)
+    if data["attempt_id"] is None:
+        del data["attempt_id"]
     with destination.open(create=True) as stream:
-        stream.write(json.dumps(asdict(receipt), separators=(",", ":")).encode("ascii"))
+        stream.write(json.dumps(data, separators=(",", ":")).encode("ascii"))
         stream.write(b"\n")
         stream.flush()
 
@@ -147,6 +168,11 @@ def read_receipt(path, excluded):
         and len(item.log_identity) == 3
         and all(type(value) is int and value >= 0 for value in item.log_identity)
         and (item.contract_digest is None or valid_state(item.contract_digest))
+        and (item.attempt_id is None or (
+            valid_state(item.contract_digest)
+            and isinstance(item.attempt_id, str)
+            and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", item.attempt_id)
+        ))
         and valid_timestamp(item.started_at)
         and type(item.duration_seconds) in (int, float)
         and 0 <= item.duration_seconds < math.inf
@@ -158,7 +184,7 @@ def read_receipt(path, excluded):
     return item
 
 
-def validate_receipt(path, current: WorkspaceSnapshot, contract=None):
+def validate_receipt(path, current: WorkspaceSnapshot, contract=None, *, attempt=None):
     """Read evidence without executing commands. Return passing or negative gate evidence."""
     try:
         item = read_receipt(path, current.root_identity)
@@ -174,6 +200,17 @@ def validate_receipt(path, current: WorkspaceSnapshot, contract=None):
             return None, "wrong_contract"
         if contract.checks.get(item.check_id) != tuple(item.argv):
             return None, "unapproved_command"
+    if attempt is not None:
+        check_id, attempt_id = attempt
+        if item.check_id != check_id:
+            return None, "wrong_check"
+        if item.attempt_id is None:
+            return None, "unbound_attempt"
+        if item.attempt_id != attempt_id:
+            return None, "wrong_attempt"
+    if item.attempt_id is not None and contract is not None:
+        if not matches_attempt(item.attempt_id, current, contract, item.check_id):
+            return None, "invalid_attempt_binding"
     if item.after_state is None:
         return None, "state_unavailable"
     if item.before_state != item.after_state:

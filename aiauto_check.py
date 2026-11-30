@@ -20,6 +20,7 @@ def main(*, streaming=False, standalone=False):
     parser.add_argument("--log", type=Path, required=True, action=SetOnce)
     parser.add_argument("--receipt", type=Path, action=SetOnce)
     parser.add_argument("--contract", type=Path, action=SetOnce)
+    parser.add_argument("--attempt-id", action=SetOnce)
     parser.add_argument("--timeout", type=int, action=SetOnce)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -47,7 +48,7 @@ def main(*, streaming=False, standalone=False):
             result = collect(
                 args.project, args.check_id, tuple(command), args.log, timeout,
                 receipt_path=args.receipt, contract_path=args.contract,
-                output_fd=output_fd, cancellation=cancellation,
+                output_fd=output_fd, cancellation=cancellation, attempt_id=args.attempt_id,
             )
         finally:
             if output_fd is not None:

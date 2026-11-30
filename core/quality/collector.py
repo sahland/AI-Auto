@@ -19,6 +19,7 @@ from core.quality.receipt import (
     LIMITATIONS,
     Receipt,
     log_digest,
+    matches_attempt,
     valid_argv,
     write_receipt,
 )
@@ -150,6 +151,7 @@ def execute(argv, root, stream, timeout, output_fd, cancellation):
 def collect(
     project, check_id, argv, log_path, timeout=120, *,
     receipt_path=None, contract_path=None, output_fd=None, cancellation=None,
+    attempt_id=None,
 ):
     if not isinstance(check_id, str) or not check_id.strip():
         raise ValueError("Invalid check identifier")
@@ -169,6 +171,11 @@ def collect(
             raise ValueError("A contract-bound check requires a receipt")
         if contract.checks.get(check_id) != argv:
             raise ValueError("Check identifier and arguments must match the contract")
+
+    if attempt_id is not None and (
+        contract is None or not matches_attempt(attempt_id, before, contract, check_id)
+    ):
+        raise ValueError("Attempt identity must match the project, contract and check")
 
     with ExitStack() as stack:
         log = stack.enter_context(artifact(log_path, before.root_identity))
@@ -231,6 +238,7 @@ def collect(
                 fingerprint_version=FINGERPRINT_VERSION,
                 log_identity=log_id,
                 contract_digest=contract.digest if contract else None,
+                attempt_id=attempt_id,
             )
 
         cancellation.commit()
