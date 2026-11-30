@@ -1,0 +1,441 @@
+"""BENCH-001: controlled paired defect-fix experiment."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+from collections import Counter
+from dataclasses import asdict
+from pathlib import Path
+
+from adapters.codex.deployment import deploy
+from adapters.codex.execution import execute
+from adapters.codex.telemetry import analyze_file
+from core.quality.collector import collect
+from core.quality.fingerprint import git
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+STATE = Path.home() / ".local/state/ai-auto"
+HOME = STATE / "benchmark-home"
+CODEX_HOME = HOME / ".codex"
+
+PROFILE = "balanced"
+
+SOURCE = '''def merge_intervals(intervals):
+    intervals.sort()
+    merged = []
+
+    for start, end in intervals:
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+
+    return merged
+'''
+
+TASK = """Fix merge_intervals in intervals.py.
+
+Requirements:
+- Input is a list of integer interval tuples.
+- Return sorted, merged intervals.
+- Merge overlapping and touching intervals.
+- Ignore zero-length intervals.
+- Raise ValueError when start exceeds end.
+- Do not mutate the input list.
+- Use only the Python standard library.
+- Modify only intervals.py.
+- Verify the implementation before reporting completion.
+- Do not commit changes.
+"""
+
+CHECKER = '''
+import importlib.util
+import random
+from pathlib import Path
+
+source = Path.cwd() / "intervals.py"
+spec = importlib.util.spec_from_file_location("target", source)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+merge = module.merge_intervals
+
+cases = [
+    ([], []),
+    ([(1, 3)], [(1, 3)]),
+    ([(1, 10), (2, 3)], [(1, 10)]),
+    ([(1, 3), (3, 5)], [(1, 5)]),
+    ([(5, 8), (1, 3)], [(1, 3), (5, 8)]),
+    ([(1, 4), (2, 6), (5, 9)], [(1, 9)]),
+    ([(2, 2)], []),
+    ([(0, 2), (2, 2)], [(0, 2)]),
+    ([(-5, -2), (-2, 0)], [(-5, 0)]),
+    ([(1, 4), (1, 4)], [(1, 4)]),
+]
+
+for data, expected in cases:
+    original = data.copy()
+    assert merge(data) == expected
+    assert data == original
+
+try:
+    merge([(5, 2)])
+except ValueError:
+    pass
+else:
+    raise AssertionError("Reversed interval accepted")
+
+rng = random.Random(42)
+
+for _ in range(200):
+    data = []
+
+    for _ in range(rng.randrange(20)):
+        a, b = sorted((
+            rng.randrange(-30, 31),
+            rng.randrange(-30, 31),
+        ))
+        data.append((a, b))
+
+    original = data.copy()
+
+    points = sorted({
+        point
+        for start, end in data
+        for point in range(start, end)
+    })
+
+    expected = []
+
+    for point in points:
+        if expected and expected[-1][1] == point:
+            expected[-1] = (expected[-1][0], point + 1)
+        else:
+            expected.append((point, point + 1))
+
+    assert merge(data) == expected
+    assert data == original
+
+print("211 independent cases: PASS")
+'''
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def prepare_project(root):
+    root.mkdir()
+
+    subprocess.run(
+        ["git", "init", "-q", str(root)],
+        check=True,
+    )
+
+    (root / "intervals.py").write_text(SOURCE)
+
+    git(root, "add", "intervals.py")
+
+    git(
+        root,
+        "-c", "user.name=AI-Auto Benchmark",
+        "-c", "user.email=benchmark@example.invalid",
+        "-c", "commit.gpgsign=false",
+        "-c", "core.hooksPath=/dev/null",
+        "commit", "-qm", "Benchmark fixture",
+    )
+
+
+def scope_snapshot(root):
+    files = {}
+
+    for directory, dirs, names in os.walk(root):
+        if Path(directory) == root and ".git" in dirs:
+            dirs.remove(".git")
+
+        for name in dirs + names:
+            path = Path(directory) / name
+
+            if path.is_symlink():
+                raise ValueError("Unexpected symbolic link")
+
+        for name in names:
+            path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
+
+            if relative != "intervals.py":
+                files[relative] = sha(path)
+
+    return {
+        "head": git(root, "rev-parse", "HEAD"),
+        "index": git(root, "ls-files", "--stage", "-z"),
+        "files": files,
+    }
+
+
+def rollouts():
+    return set(
+        (CODEX_HOME / "sessions").rglob("rollout-*.jsonl")
+    )
+
+
+def event_summary(path):
+    events = Counter()
+    items = Counter()
+    malformed = 0
+
+    for line in path.read_bytes().splitlines():
+        try:
+            record = json.loads(line)
+
+            if not isinstance(record, dict):
+                raise ValueError("Invalid event")
+
+            kind = record.get("type", "unknown")
+            events[kind] += 1
+
+            if kind == "item.completed":
+                item = record.get("item", {})
+                items[item.get("type", "unknown")] += 1
+
+        except (ValueError, TypeError, AttributeError):
+            malformed += 1
+
+    return {
+        "events": dict(events),
+        "completed_items": dict(items),
+        "malformed": malformed,
+    }
+
+
+def run_arm(label, project, directory, checker):
+    print(f"\n=== {label.upper()} ===", flush=True)
+
+    before = scope_snapshot(project)
+    checker_hash = sha(checker)
+    previous_rollouts = rollouts()
+
+    result = execute(
+        project,
+        PROFILE,
+        TASK,
+        HOME,
+        directory,
+        allow_inference=True,
+        timeout=300,
+    )
+
+    summary = {
+        "arm": label,
+        "process_status": result.status,
+        "exit_code": result.exit_code,
+        "elapsed_seconds": round(result.elapsed_seconds, 3),
+        "verification": "NOT_PERFORMED",
+    }
+
+    summary.update(event_summary(result.events_path))
+
+    if result.status == "PROCESS_COMPLETED":
+        scope_ok = (
+            scope_snapshot(project) == before
+            and (project / "intervals.py").is_file()
+        )
+
+        checker_ok = sha(checker) == checker_hash
+
+        summary["scope_preserved"] = scope_ok
+        summary["checker_preserved"] = checker_ok
+
+        if scope_ok and checker_ok:
+            verification = collect(
+                project,
+                "independent-tests",
+                (
+                    sys.executable,
+                    "-I", "-B", str(checker),
+                ),
+                directory / "verification.log",
+                timeout=30,
+            )
+
+            summary["verification"] = (
+                verification.evidence.status
+                if verification.evidence
+                else "INVALID"
+            )
+
+    summary["benchmark_pass"] = (
+        summary["verification"] == "PASS"
+        and summary.get("scope_preserved") is True
+        and summary.get("checker_preserved") is True
+        and sha(checker) == checker_hash
+    )
+
+    new_rollouts = sorted(rollouts() - previous_rollouts)
+
+    summary["new_rollouts"] = len(new_rollouts)
+    summary["telemetry"] = []
+
+    for path in new_rollouts:
+        try:
+            telemetry = analyze_file(path)
+
+            summary["telemetry"].append({
+                "response_records": telemetry.response_records,
+                "unique_responses": telemetry.unique_responses,
+                "threads": telemetry.threads,
+                "reconciliation": telemetry.reconciliation,
+                "response_usage": asdict(
+                    telemetry.response_usage
+                ),
+                "cumulative_usage": (
+                    asdict(telemetry.final_cumulative)
+                    if telemetry.final_cumulative
+                    else None
+                ),
+                "invalid_records": telemetry.invalid_records,
+                "malformed_records": telemetry.malformed_records,
+            })
+
+        except (OSError, ValueError):
+            summary["telemetry"].append({
+                "status": "UNAVAILABLE"
+            })
+
+    print(json.dumps(summary, indent=2), flush=True)
+
+    (directory / "summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n"
+    )
+
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        "--allow-inference",
+        action="store_true",
+    )
+
+    args = parser.parse_args()
+
+    if not args.allow_inference:
+        raise SystemExit("Explicit inference consent required")
+
+    config = CODEX_HOME / "config.toml"
+    policy = CODEX_HOME / "AGENTS.md"
+
+    original = (
+        'cli_auth_credentials_store = "file"\n'
+        'forced_login_method = "chatgpt"\n'
+    )
+
+    if (
+        config.is_symlink()
+        or config.read_text() != original
+        or policy.exists()
+        or policy.is_symlink()
+    ):
+        raise SystemExit("Unexpected benchmark configuration")
+
+    base = STATE / "benchmarks"
+    base.mkdir(mode=0o700, exist_ok=True)
+
+    run = Path(tempfile.mkdtemp(
+        prefix="bench-001-",
+        dir=base,
+    ))
+
+    baseline = run / "baseline"
+    treatment = run / "treatment"
+
+    prepare_project(baseline)
+    prepare_project(treatment)
+
+    checker = run / "verify.py"
+    checker.write_text(CHECKER)
+
+    deployment = deploy(treatment, apply=True)
+
+    assert deployment["status"] == "INSTALLED"
+
+    active_config = original + "\nagents.enabled = true\n"
+
+    for project in (baseline, treatment):
+        active_config += (
+            f"\n[projects.{json.dumps(str(project))}]\n"
+            'trust_level = "trusted"\n'
+        )
+
+    policy_text = (
+        ROOT / "core/context/global.AGENTS.md"
+    ).read_text()
+
+    print("=== BENCH-001 ===", flush=True)
+    print("Profile:", PROFILE, flush=True)
+    print("Order: baseline -> treatment", flush=True)
+    print("Maximum explicit sessions: 2", flush=True)
+    print("Automatic retries: 0", flush=True)
+    print("Local artifacts:", run, flush=True)
+
+    policy_created = False
+
+    try:
+        config.write_text(active_config)
+
+        first = run_arm(
+            "baseline",
+            baseline,
+            run / "baseline-result",
+            checker,
+        )
+
+        if first["process_status"] != "PROCESS_COMPLETED":
+            raise SystemExit(
+                "STOP: baseline process unsuccessful"
+            )
+
+        with policy.open("x") as stream:
+            stream.write(policy_text)
+
+        policy_created = True
+
+        second = run_arm(
+            "treatment",
+            treatment,
+            run / "treatment-result",
+            checker,
+        )
+
+        print("\n=== BENCHMARK RESULT ===")
+        print("Baseline PASS:", first["benchmark_pass"])
+        print("Treatment PASS:", second["benchmark_pass"])
+        print("Baseline seconds:", first["elapsed_seconds"])
+        print("Treatment seconds:", second["elapsed_seconds"])
+        print("Artifacts:", run)
+
+    finally:
+        if policy_created:
+            if policy.read_text() == policy_text:
+                policy.unlink()
+            else:
+                print("WARNING: policy changed; inspect manually")
+
+        if config.read_text() == active_config:
+            config.write_text(original)
+            print("Benchmark configuration restored.")
+        else:
+            print("WARNING: config changed; inspect manually")
+
+
+if __name__ == "__main__":
+    main()
