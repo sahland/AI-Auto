@@ -42,15 +42,19 @@ No nested delegation or automatic retries by default.
 
 ## Verify
 
-- Run relevant deterministic checks.
-- Inspect the resulting diff and unintended changes.
-- Preserve failures and distinguish unexecuted checks.
-- Require fresh evidence for acceptance.
-- For critical changes, require independent review.
-- Review high-risk design decisions before implementation.
-- Instructions do not enforce sandbox permissions.
-
-Never claim independent review when only self-review occurred.
+- Use the developer-approved acceptance contract and the
+  [Quickstart](../../../docs/QUICKSTART.md#evidence-handoff-and-task-acceptance).
+  Resolve missing approval with the developer. Check authorization and runtime
+  permissions before execution. Never self-authorize privileged checks or
+  treat these instructions as enforcement of runtime permissions.
+- Reuse current passing receipts validated by `aiauto evidence` against the
+  project and contract. Exclude stale, unrelated, or invalid receipts.
+- Prefer deterministic checks over model-based verification. Run only needed,
+  authorized checks using the contract's exact arguments with
+  `aiauto_check` or `aiauto_local`. Inspect the diff and preserve failures.
+- Run `aiauto gate` with the approved contract, applicable receipts, and
+  actual phase progress. Critical tasks require a current independent review.
+  Never report self-review as independent.
 
 ## Report
 
@@ -60,5 +64,6 @@ Return:
 - Actual verification results.
 - Remaining risks and required actions.
 
-Missing mandatory evidence prevents acceptance.
+Report PARTIAL when useful work exists and mandatory evidence is missing.
+Preserve BLOCKED or FAILED when the gate identifies a blocker or failure.
 Do not commit, push or deploy without authorization.

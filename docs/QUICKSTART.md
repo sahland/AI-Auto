@@ -80,6 +80,15 @@ python3 -m aiauto gate --project "$project" --contract "$contract" \
   --completed VERIFY --useful-work --receipt "$evidence_dir/tests.json"
 ```
 
+For daily work, validate existing receipts with `aiauto evidence` against
+the current project and approved contract before scheduling checks. Reuse
+current passing receipts. Exclude stale or unrelated receipts and run only
+the needed, authorized deterministic checks with the approved arguments.
+Pass the actual completed phases to the gate. If useful work exists and
+mandatory evidence is missing, report `PARTIAL`. Preserve `BLOCKED` for
+unresolved blockers and `FAILED` when the gate reports failure. Obtain any
+privileged authorization from the operator and obey runtime restrictions.
+
 Both collection commands still support checks without a contract or receipt.
 A schema 2 receipt collected without a contract is diagnostic only. Older
 receipts must be recollected for fingerprint version 2. The gate requires an
