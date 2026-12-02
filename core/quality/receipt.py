@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from core.platform_support import file_stat
 from core.quality.artifacts import artifact, identity
 from core.quality.fingerprint import FINGERPRINT_VERSION, WorkspaceSnapshot
 from core.quality.gate import Evidence, nonempty, valid_state
@@ -75,10 +76,10 @@ def write_receipt(destination, receipt):
 
 
 def log_digest(stream):
-    before = os.fstat(stream.fileno())
+    before = file_stat(stream.fileno())
     stream.seek(0)
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    after = os.fstat(stream.fileno())
+    after = file_stat(stream.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
         after.st_size, after.st_mtime_ns, after.st_ctime_ns
     ):

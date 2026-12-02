@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from core.platform_support import WINDOWS
+
 
 TESTED_VERSION = "0.171.0-alpha.13.2"
 
@@ -20,16 +22,17 @@ def resolve_binary():
     if override:
         candidates = (Path(override).expanduser(),)
     else:
-        located = shutil.which("codex")
+        located = shutil.which("codex.exe" if WINDOWS else "codex")
 
         candidates = (
-            EMBEDDED_BINARY,
+            None if WINDOWS else EMBEDDED_BINARY,
             Path(located) if located else None,
         )
 
     for candidate in candidates:
         if (
             candidate is not None
+            and (not WINDOWS or candidate.suffix.lower() == ".exe")
             and candidate.is_file()
             and os.access(candidate, os.X_OK)
         ):

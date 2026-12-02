@@ -1,6 +1,7 @@
 import argparse
 import io
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -534,11 +535,16 @@ class TaskExecutionTests(unittest.TestCase):
         unrelated = self.advance("--reconcile", "wrong-attempt", code=2)
         self.assertIn("exact interactive attempt", unrelated["reason"])
         other = self.base / "other"
-        with patch.object(self, "store", other):
-            for options in (("--interactive", "start"), ("--allow-inference",),
-                            ("--interactive", "failed"), ("--reconcile", attempt)):
-                denied = self.advance(*options, code=2)
-                self.assertIn("another task store", denied["reason"])
+        home = self.base / "dedicated"
+        (home / ".codex").mkdir(parents=True)
+        for profile in (self.base / "profile-one", self.base / "profile-two"):
+            with (patch.object(self, "store", other),
+                  patch.dict(os.environ, {"USERPROFILE": str(profile), "HOME": str(profile)})):
+                for options in (("--interactive", "start"),
+                                ("--allow-inference", "--native-home", home),
+                                ("--interactive", "failed"), ("--reconcile", attempt)):
+                    denied = self.advance(*options, code=2)
+                    self.assertIn("another task store", denied["reason"])
         self.update(self.task("status")["revision"], "--complete", "IMPLEMENT", code=2)
         self.advance("--complete", "IMPLEMENT", code=2)
         with patch.object(self, "store", other):

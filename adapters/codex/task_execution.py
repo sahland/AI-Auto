@@ -1,8 +1,6 @@
 """Drive an approved task through existing Codex and deterministic components."""
 
 import hashlib
-import os
-import pwd
 import re
 import signal
 import sys
@@ -10,12 +8,13 @@ import time
 
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from shlex import join
 from types import SimpleNamespace
 from uuid import uuid4
 
 from adapters.codex import execution, telemetry
 from core.context import memory
+from core.platform_support import (HANDLED_SIGNALS, coordination_home, directory_stat,
+                                   host_command, list_directory)
 from core.execution import task
 from core.execution.protocol import progress
 from core.measurement.economics import public_usage
@@ -29,7 +28,7 @@ from core.quality.receipt import read_json_object
 @contextmanager
 def signals(handler):
     previous = {sig: signal.signal(sig, handler)
-                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+                for sig in HANDLED_SIGNALS}
     try:
         yield
     finally:
@@ -121,7 +120,7 @@ def discover_usage(native, current, shared, owner):
 
 
 def coordination_root():
-    return Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".local/state/aiauto/native-execution"
+    return coordination_home() / ".local/state/aiauto/native-execution"
 
 
 @contextmanager
@@ -160,7 +159,7 @@ def set_pending(store, pending):
 
 
 def store_identity(store):
-    return list(identity(os.fstat(store[0].parent_fd)))
+    return list(identity(directory_stat(store[0].parent_fd)))
 
 
 def upgrade_record(shared):
@@ -191,7 +190,7 @@ def upgrade_record(shared):
 
 def check_legacy_attempts(store, project, ordinal):
     lock, _ = store
-    for name in sorted(os.listdir(lock.parent_fd)):
+    for name in sorted(list_directory(lock.parent_fd)):
         if not re.fullmatch(r"[a-f0-9]{64}\.json", name):
             continue
         location = Artifact(lock.path.parent / name, lock.parent_fd, lock.excluded)
@@ -617,4 +616,4 @@ def host_check_command(root, contract_path, entry, log, argv):
         "--attempt-id", entry["attempt_id"], "--receipt", entry["receipt"],
         "--log", str(log), "--", *argv,
     ]
-    return join(command)
+    return host_command(command)
