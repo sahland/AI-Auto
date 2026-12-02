@@ -70,7 +70,7 @@ exit_code = api(kernel, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWOR
 
 JOB_LIST = 0x0002000D
 HANDLE_LIST = 0x00020002
-CREATE_FLAGS = 0x00080000 | 0x00000400 | 0x08000000  # Extended startup, Unicode, no console.
+CREATE_FLAGS = 0x00080000 | 0x00000400 | 0x00000008  # Extended startup, Unicode, detached (no console host).
 
 
 def executable(argv0, root):

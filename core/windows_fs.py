@@ -72,7 +72,6 @@ nt_list = api(nt, "NtQueryDirectoryFile", C.c_long, W.HANDLE, W.HANDLE, C.c_void
 
 open_handle = api(kernel, "CreateFileW", W.HANDLE, W.LPCWSTR, W.DWORD,
                   W.DWORD, C.c_void_p, W.DWORD, W.DWORD, W.HANDLE)
-reopen_handle = api(kernel, "ReOpenFile", W.HANDLE, W.HANDLE, W.DWORD, W.DWORD, W.DWORD)
 close = api(kernel, "CloseHandle", W.BOOL, W.HANDLE)
 get_info = api(kernel, "GetFileInformationByHandle", W.BOOL, W.HANDLE, C.POINTER(Information))
 get_info_ex = api(kernel, "GetFileInformationByHandleEx", W.BOOL, W.HANDLE, C.c_int,
@@ -187,7 +186,7 @@ def child_handle(parent, name, access, share, *, create=False, directory=False):
     name_buffer = C.create_unicode_buffer(name)
     native_name = UnicodeName(encoded_length, encoded_length + 2, C.addressof(name_buffer))
     descriptor = C.c_void_p()
-    if create and not directory:
+    if create:
         acl = f"D:P(A;;FA;;;{user_sid()})(A;;FA;;;SY)(A;;FA;;;BA)"
         require(from_sddl(acl, 1, C.byref(descriptor), None))
     attributes = ObjectAttributes(C.sizeof(ObjectAttributes), parent, C.pointer(native_name),
@@ -214,8 +213,11 @@ class Directory:
 def directory(path, excluded, *, create=False):
     path = checked_path(path, allow_root=True)
     require_ntfs(path)
+    # Rename opens the target directory internally for FILE_WRITE_DATA. Allow
+    # write sharing on directory guards, but deny delete sharing throughout
+    # traversal so checked ancestors cannot be renamed or removed.
     with ExitStack() as stack:
-        handle = open_handle(path.anchor, READ_ATTRIBUTES | TRAVERSE, 1, None, 3,
+        handle = open_handle(path.anchor, READ_ATTRIBUTES | TRAVERSE, 3, None, 3,
                              NO_FOLLOW | BACKUP_SEMANTICS, None)
         if handle == INVALID_HANDLE:
             raise C.WinError(C.get_last_error())
@@ -227,14 +229,14 @@ def directory(path, excluded, *, create=False):
                 if index == len(path.parts) - 1:
                     access |= READ_CONTROL
                 try:
-                    child = child_handle(handle, part, access, 1, directory=True)
+                    child = child_handle(handle, part, access, 3, directory=True)
                 except FileNotFoundError:
                     if not create:
                         raise
                     try:
-                        child = child_handle(handle, part, access, 1, create=True, directory=True)
+                        child = child_handle(handle, part, access, 3, create=True, directory=True)
                     except FileExistsError:
-                        child = child_handle(handle, part, access, 1, directory=True)
+                        child = child_handle(handle, part, access, 3, directory=True)
                 stack.callback(close, child)
                 handle = child
             info = directory_stat(Directory(handle))
@@ -244,7 +246,7 @@ def directory(path, excluded, *, create=False):
 
 
 def create_directory(parent, name):
-    close(child_handle(parent.handle, name, READ_ATTRIBUTES, 1, create=True, directory=True))
+    close(child_handle(parent.handle, name, READ_ATTRIBUTES, 3, create=True, directory=True))
 
 
 def canonical_directory(path):
@@ -261,9 +263,15 @@ def directory_stat(item):
 
 
 def list_directory(item):
-    handle = reopen_handle(item.handle, GENERIC_READ, 1, BACKUP_SEMANTICS | NO_FOLLOW)
-    if handle == INVALID_HANDLE:
-        raise C.WinError(C.get_last_error())
+    # ReOpenFile cannot reopen our NtCreateFile directory guards on Windows.
+    # An empty relative NT name reopens the same object with its own scan cursor.
+    name = UnicodeName(0, 0, None)
+    attributes = ObjectAttributes(C.sizeof(ObjectAttributes), item.handle, C.pointer(name),
+                                  0x40, None, None)
+    result = W.HANDLE()
+    nt_check(nt_open(C.byref(result), GENERIC_READ | 0x100000, C.byref(attributes),
+                     C.byref(IOStatus()), None, 0, 3, 1, NO_FOLLOW | 0x20 | 1, None, 0))
+    handle = result.value
     handle = validated_handle(handle, directory=True)
     names = []
     try:
