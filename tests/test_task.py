@@ -346,6 +346,25 @@ class TaskExecutionTests(unittest.TestCase):
             code = aiauto.main()
         return code, json.loads(output.getvalue()), adapter.call_count
 
+    def host_argv(self, argv):
+        # The real bridge runs in a separate process with disposable coordination.
+        bootstrap = (
+            "from pathlib import Path; import runpy,sys;"
+            "from adapters.codex import task_execution;"
+            "root=Path(sys.argv.pop(1)); task_execution.coordination_root=lambda:root;"
+            "sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')"
+        )
+        return [sys.executable, "-B", "-c", bootstrap, str(self.base / "coordination"), *argv[1:]]
+
+    def host(self, handoff):
+        import shlex
+        return subprocess.run(self.host_argv(shlex.split(handoff["command"])), capture_output=True)
+
+    def recover_host(self, *args, code=0):
+        observed, result, calls = self.controller(self.task_args("status", "--show-handoff", *args))
+        self.assertEqual((observed, calls), (code, 0), result)
+        return result
+
     def fake(self, root, profile, prompt, home, path, *, allow_inference, status="PROCESS_COMPLETED"):
         from adapters.codex.execution import NativeResult
 
@@ -589,10 +608,7 @@ class TaskExecutionTests(unittest.TestCase):
         self.prepare(failing_check=True)
         self.advance("--complete", "IMPLEMENT", code=2)
         first = self.advance("--register-check", "tests", code=2)["verification"]
-        self.cli("--project", self.project, "--contract", self.contract, "--check-id", "tests",
-                 "--log", first["log"], "--receipt", first["receipt"], "--attempt-id",
-                 first["attempt_id"], "--", sys.executable, "-c", "raise SystemExit(7)",
-                 code=1, module="aiauto_local")
+        self.assertEqual(self.host(first).returncode, 1)
         self.advance("--register-check", "tests", code=2)
         Path(first["receipt"]).unlink()
         old, latest = self.task("economics")["verification_attempts"]
@@ -765,16 +781,16 @@ class TaskExecutionTests(unittest.TestCase):
         short, argv = register(0.1)
         altered = argv.copy()
         altered[altered.index("--timeout") + 1] = "3"
-        self.assertNotEqual(subprocess.run(altered, capture_output=True).returncode, 0)
+        self.assertNotEqual(subprocess.run(self.host_argv(altered), capture_output=True).returncode, 0)
         self.assertFalse(Path(short["receipt"]).exists())
         self.assertFalse(Path(short["log"]).exists())
-        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 1)
+        self.assertEqual(subprocess.run(self.host_argv(argv), capture_output=True).returncode, 1)
         self.assertEqual(self.task("status")["checks"]["tests"], "check_timed_out")
         self.assertEqual(self.task("economics")["verification_attempts"][0]["status"], "TIMEOUT")
 
         long, argv = register(3)
         self.assertNotEqual(short["attempt_id"], long["attempt_id"])
-        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0)
+        self.assertEqual(subprocess.run(self.host_argv(argv), capture_output=True).returncode, 0)
         path = Path(long["receipt"])
         original = path.read_bytes()
         evidence = ("evidence", "--project", self.project, "--receipt", path)
@@ -785,7 +801,7 @@ class TaskExecutionTests(unittest.TestCase):
                          "wrong_contract")
         modified = json.loads(original)
         del modified["timeout_seconds"]
-        modified["attempt_id"] = modified["attempt_id"].removeprefix("timeout.")
+        modified["attempt_id"] = modified["attempt_id"].removeprefix("workspace.")
         path.write_text(json.dumps(modified))
         self.assertEqual(json.loads(self.cli(*evidence, code=1)),
                          {"status": "REJECTED", "reason": "attempt_contract_required"})
@@ -859,12 +875,15 @@ class TaskExecutionTests(unittest.TestCase):
         legacy = attempt_identity("0" * 32, current, contract, "tests")
         row["attempts"][0]["attempt_id"] = legacy
         del row["attempts"][0]["timeout_seconds"]
+        del row["attempts"][0]["registration_state"]
+        legacy_receipt = self.base / "legacy-receipt.json"
+        row["attempts"][0]["receipt"] = str(legacy_receipt)
         path.write_text(json.dumps(row))
-        self.cli(*TaskTests.collector_args(self, Path(handoff["receipt"]), legacy),
+        self.cli(*TaskTests.collector_args(self, legacy_receipt, legacy),
                  "--timeout", "3", "--", *self.command, module="aiauto_check")
-        receipt = json.loads(Path(handoff["receipt"]).read_bytes())
+        receipt = json.loads(legacy_receipt.read_bytes())
         self.assertNotIn("timeout_seconds", receipt)
-        evidence = ("evidence", "--project", self.project, "--receipt", handoff["receipt"])
+        evidence = ("evidence", "--project", self.project, "--receipt", legacy_receipt)
         self.assertEqual(json.loads(self.cli(*evidence, "--contract", self.contract))["status"], "VALID")
         self.assertEqual(json.loads(self.cli(*evidence, code=1)),
                          {"status": "REJECTED", "reason": "attempt_contract_required"})
@@ -884,6 +903,147 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertEqual(result["checks"]["tests"], "check_timed_out")
         attempt, = self.task("economics")["verification_attempts"]
         self.assertEqual((attempt["timeout_seconds"], attempt["status"]), (0.25, "TIMEOUT"))
+
+    def test_recover_authorized_host_handoff_without_duplicate_attempts(self):
+        import shlex
+
+        data = json.loads(self.contract.read_bytes())
+        data["checks"]["other"] = [sys.executable, "-c", "print('second check')"]
+        self.contract.write_text(json.dumps(data))
+        self.prepare()
+        self.advance("--interactive", "start", code=2)
+        self.advance("--complete", "IMPLEMENT", code=2)
+        original = self.task("status")
+        # No registration occurred when the host action could not start.
+        self.assertEqual(self.recover_host("tests", code=2)["outcome"], "BLOCKED")
+        self.assertEqual(self.task("status"), original)
+
+        for check, seconds in (("tests", 7), ("other", 11)):
+            first = self.advance("--register-check", check, "--timeout", seconds, code=2)["verification"]
+            registered = self.task("status")
+            # A denied execution or lost response leaves the same registration available.
+            recovered = self.recover_host(check)["verification"]
+            self.assertEqual(recovered, first)
+            self.assertEqual(self.task("status"), registered)
+            argv = shlex.split(recovered["command"])
+            self.assertEqual(argv[argv.index("--") + 1:], data["checks"][check])
+            self.assertEqual(float(argv[argv.index("--timeout") + 1]), seconds)
+            result = subprocess.run(self.host_argv(argv), capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # If the tool response is lost after publication, use the existing receipt.
+            self.assertEqual(self.recover_host(check, code=2)["outcome"], "BLOCKED")
+            self.assertEqual(self.task("status")["checks"][check], "PASS")
+
+        self.assertEqual(self.advance()["outcome"], "ACCEPTED")
+        last = self.task("status")
+        self.assertEqual(len(last["attempts"]), 2)
+        self.assertEqual(self.advance()["outcome"], "ACCEPTED")
+        self.assertEqual(self.task("status")["attempts"], last["attempts"])
+
+    def test_recover_authorized_host_handoff_preserves_interrupted_verification(self):
+        import shlex
+
+        self.prepare()
+        self.alternate_store("other")
+        self.advance("--complete", "IMPLEMENT", code=2)
+        handoff = self.advance("--register-check", "tests", code=2)["verification"]
+        self.pause.touch()
+        with subprocess.Popen(self.host_argv(shlex.split(handoff["command"])), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 5
+                while not self.ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if process.poll() is not None:
+                    self.fail(process.communicate()[1].decode())
+                self.assertTrue(self.ready.exists())
+                duplicate = self.host(handoff)
+                self.assertEqual(duplicate.returncode, 2, duplicate.stderr)
+                with patch.object(self, "store", self.base / "other"):
+                    denied = self.advance("--interactive", "start", code=2)
+                self.assertIn("temporarily unavailable", denied["reason"].lower())
+                process.send_signal(signal.SIGINT)
+                process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 130)
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                    process.communicate(timeout=10)
+        before = self.task("status")
+        self.assertTrue(Path(handoff["log"]).exists())
+        self.assertFalse(Path(handoff["receipt"]).exists())
+        self.assertNotEqual(before["checks"]["tests"], "PASS")
+        self.assertEqual(self.recover_host("tests", code=2)["outcome"], "BLOCKED")
+        self.assertEqual(self.task("status"), before)
+
+    def test_host_handoff_rejects_workspace_drift_and_supersession(self):
+        self.prepare()
+        self.advance("--complete", "IMPLEMENT", code=2)
+        original = self.source.read_bytes()
+        first = self.advance("--register-check", "tests", code=2)["verification"]
+        self.assertEqual(self.recover_host("tests")["verification"], first)
+        self.source.write_text("changed after recovery")
+        self.assertIn("Workspace differs", self.recover_host("tests", code=2)["reason"])
+        rejected = self.host(first)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn(b"Workspace differs", rejected.stderr)
+        self.assertFalse(Path(first["log"]).exists())
+        self.source.write_bytes(original)
+        second = self.advance("--register-check", "tests", code=2)["verification"]
+        self.assertNotEqual(first["attempt_id"], second["attempt_id"])
+        self.assertEqual(self.host(first).returncode, 2)
+        self.assertFalse(Path(first["log"]).exists())
+        import shlex
+        altered = shlex.split(second["command"])
+        altered.append("unapproved argument")
+        rejected = subprocess.run(self.host_argv(altered), capture_output=True)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertFalse(Path(second["log"]).exists())
+        self.assertEqual(self.host(second).returncode, 0)
+
+    def test_host_handoff_rejects_other_store_reservation_before_recovery_and_execution(self):
+        self.prepare()
+        self.alternate_store("other")
+        self.advance("--complete", "IMPLEMENT", code=2)
+        first = self.advance("--register-check", "tests", code=2)["verification"]
+        recovered = self.recover_host("tests")["verification"]
+        with patch.object(self, "store", self.base / "other"):
+            competing = self.advance("--interactive", "start", code=2)["interactive_attempt"]
+        self.assertIn("reconciliation", self.recover_host("tests", code=2)["reason"])
+        rejected = self.host(recovered)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn(b"reconciliation", rejected.stderr)
+        self.assertFalse(Path(first["log"]).exists())
+        with patch.object(self, "store", self.base / "other"):
+            self.advance("--reconcile", competing, code=2)
+        self.assertEqual(self.host(recovered).returncode, 0)
+
+    def test_legacy_a93_host_retry_requires_explicit_state_confirmation(self):
+        from core.quality.contract import load_contract
+        from core.quality.fingerprint import workspace_snapshot
+        from core.quality.receipt import attempt_identity
+
+        self.prepare()
+        self.advance("--complete", "IMPLEMENT", code=2)
+        handoff = self.advance("--register-check", "tests", "--timeout", 180, code=2)["verification"]
+        path, = self.store.rglob("*.json")
+        state = json.loads(path.read_bytes())
+        current = workspace_snapshot(self.project)
+        contract = load_contract(self.contract, current)
+        legacy = attempt_identity("0" * 32, current, contract, "tests", 180)
+        state["attempts"][0]["attempt_id"] = legacy
+        del state["attempts"][0]["registration_state"]
+        path.write_text(json.dumps(state))
+        registered = path.read_bytes()
+        self.assertIn("lacks workspace binding", self.recover_host("tests", code=2)["reason"])
+        recovered = self.recover_host("tests", "--confirm-legacy-state",
+                              current.state_id)["verification"]
+        self.assertEqual((recovered["attempt_id"], recovered["timeout_seconds"]), (legacy, 180))
+        self.assertIsNone(recovered["registration_state"])
+        self.assertEqual(recovered["log"], handoff["log"])
+        self.assertEqual(path.read_bytes(), registered)
+        self.assertEqual(self.host(recovered).returncode, 0)
+        self.assertEqual(self.advance()["outcome"], "ACCEPTED")
 
     def test_daily_integration_smoke(self):
         quoted_contract = self.base / "approved 'contract' $(fixture).json"
@@ -917,11 +1077,11 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertEqual(float(argv[index]), 120)
         self.assertEqual(self.task("status")["attempts"][0]["timeout_seconds"], 120)
         argv[index] = "1"
-        rejected = subprocess.run(argv, capture_output=True)
+        rejected = subprocess.run(self.host_argv(argv), capture_output=True)
         self.assertEqual(rejected.returncode, 2)
         self.assertFalse(Path(handoff["log"]).exists())
         self.assertFalse(Path(handoff["receipt"]).exists())
-        local = subprocess.run(["/bin/sh", "-ec", handoff["command"]], cwd=self.base,
+        local = subprocess.run(["/bin/sh", "-ec", shlex.join(self.host_argv(shlex.split(handoff["command"])))],
                                capture_output=True, text=True)
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertEqual(self.advance()["next_action"], "done")
@@ -1039,9 +1199,8 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertIn("interactive attempt", blocked["reason"])
         self.advance("--complete", "IMPLEMENT", code=2)
         handoff = self.advance("--register-check", "tests", code=2)["verification"]
-        self.cli("--project", self.project, "--contract", self.contract, "--check-id", "tests",
-                 "--log", handoff["log"], "--receipt", handoff["receipt"],
-                 "--attempt-id", handoff["attempt_id"], "--", *self.command, module="aiauto_local")
+        result = self.host(handoff)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.advance(code=2)["next_action"], "obtain_independent_review")
         state = self.task("status")
         review = self.base / "review.json"

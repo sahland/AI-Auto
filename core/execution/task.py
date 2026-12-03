@@ -99,7 +99,7 @@ def validate_state(state, binding, current, contract):
     for attempt in state["attempts"]:
         if (
             not isinstance(attempt, dict)
-            or attempt.keys() - {"result", "duration_seconds", "timeout_seconds"} != {"check_id", "receipt", "registered_at", "attempt_id"}
+            or attempt.keys() - {"result", "duration_seconds", "timeout_seconds", "registration_state"} != {"check_id", "receipt", "registered_at", "attempt_id"}
             or not isinstance(attempt["check_id"], str)
             or attempt["check_id"] not in contract.checks
             or not absolute_path(attempt["receipt"])
@@ -107,7 +107,8 @@ def validate_state(state, binding, current, contract):
             or not valid_timestamp(attempt["registered_at"])
             or ("timeout_seconds" in attempt and not valid_timeout(attempt["timeout_seconds"]))
             or not matches_attempt(attempt["attempt_id"], current, contract, attempt["check_id"],
-                                   attempt.get("timeout_seconds"))
+                                   attempt.get("timeout_seconds"), attempt.get("registration_state"))
+            or ("registration_state" in attempt and not valid_state(attempt["registration_state"]))
             or attempt["attempt_id"] in identities
             or not duration(attempt.get("duration_seconds"))
         ):
@@ -229,7 +230,7 @@ def reference(path, current, *, absent=False):
         return str(item.path)
 
 
-def register_attempt(state, current, contract, phase, check, receipt, *, timeout_seconds=DEFAULT_TIMEOUT):
+def register_attempt(state, current, contract, phase, check, receipt, *, timeout_seconds=DEFAULT_TIMEOUT, registration_state=None):
     if check not in contract.checks or "VERIFY" not in (*phase.completed, phase.next_phase):
         raise ValueError("Attempt must be an approved check at or after VERIFY")
     if not valid_timeout(timeout_seconds):
@@ -242,10 +243,12 @@ def register_attempt(state, current, contract, phase, check, receipt, *, timeout
         archive_attempt(previous, current, contract)
     entry = {
         "check_id": check, "receipt": path,
-        "attempt_id": attempt_identity(uuid4().hex, current, contract, check, timeout_seconds),
+        "attempt_id": attempt_identity(uuid4().hex, current, contract, check, timeout_seconds, registration_state),
         "registered_at": datetime.now(timezone.utc).isoformat(),
         "timeout_seconds": timeout_seconds,
     }
+    if registration_state is not None:
+        entry["registration_state"] = registration_state
     state["attempts"].append(entry)
     state["last_decision"] = None
     return entry
@@ -429,6 +432,17 @@ def run(args, current, project, store):
         raise ValueError("Revision requires an explicit update")
 
     decision, next_action, checks = assess(state, current, contract, phase)
+    handoff = {}
+    if getattr(args, "confirm_legacy_state", None) is not None and not args.show_handoff:
+        raise ValueError("--confirm-legacy-state requires --show-handoff")
+    if action == "status" and getattr(args, "show_handoff", None) is not None:
+        from adapters.codex.task_execution import recover_check_handoff
+
+        if next_action != "resolve_verification":
+            raise ValueError("Host handoff recovery requires the verification phase")
+        handoff["verification"] = recover_check_handoff(
+            state, current, contract, store, args.show_handoff, args.confirm_legacy_state,
+        )
     if action == "finalize":
         state["last_decision"] = decision
         if decision["outcome"] == "ACCEPTED":
@@ -440,7 +454,7 @@ def run(args, current, project, store):
         fresh()
         lock.verify(lock_stream)
 
-    return summary(state, decision, checks), OUTCOMES[decision["outcome"]] if action == "finalize" else 0
+    return summary(state, decision, checks) | handoff, OUTCOMES[decision["outcome"]] if action == "finalize" else 0
 
 
 def history_references(state):
@@ -492,7 +506,8 @@ def task_command(args):
             if args.id is None:
                 raise ValueError("Task ID is required")
             path = args.store or default_store()
-            with memory.store_directory(path, project, create=args.task_action == "start") as store:
+            with memory.store_directory(path, project, create=args.task_action == "start",
+                                        init_lock=not getattr(args, "show_handoff", None)) as store:
                 result, code = run(args, current, project, store)
         sys.stdout.buffer.write(memory.encode(result) + b"\n")
         return code
@@ -514,7 +529,9 @@ def add_task_command(commands, singleton):
     start.add_argument("--contract", required=True, type=Path, action=singleton)
     start.add_argument("--implementer-id", required=True, action=singleton)
     start.add_argument("--recovery-of", action=singleton, metavar="ORIGINAL_TASK_ID")
-    actions.add_parser("status", allow_abbrev=False)
+    status = actions.add_parser("status", allow_abbrev=False)
+    status.add_argument("--show-handoff", action=singleton, metavar="CHECK")
+    status.add_argument("--confirm-legacy-state", action=singleton, metavar="FINGERPRINT")
     economics = actions.add_parser("economics", allow_abbrev=False)
     economics.add_argument("--compact", action="store_true")
     context = actions.add_parser("context", allow_abbrev=False)

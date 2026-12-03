@@ -125,12 +125,12 @@ def coordination_root():
 
 
 @contextmanager
-def checkout_execution(current):
+def checkout_execution(current, *, existing=False):
     # Task store lock is already held. The checkout lock is always acquired
     # second, without waiting, before the nonblocking memory lock.
     path = coordination_root()
     key = {"root_identity": list(current.root_identity)}
-    with memory.store_directory(path, key, create=True, nonblocking=True) as store:
+    with memory.store_directory(path, key, create=not existing, nonblocking=True, init_lock=not existing) as store:
         lock, _ = store
         marker = Artifact(lock.path.parent / "execution.json", lock.parent_fd, lock.excluded)
         try:
@@ -258,17 +258,30 @@ def upgrade_checkout(args, current, project):
     return {"outcome": "UPGRADED", "stores": len(paths)}
 
 
+def require_enrolled(shared, store):
+    upgrade = upgrade_record(shared)
+    if upgrade is None:
+        raise ValueError("Checkout upgrade required. Confirm the complete task-store inventory")
+    if "inventory" in upgrade:
+        raise ValueError("Checkout upgrade is pending. Validate the complete pending inventory")
+    if store_identity(store) not in upgrade["stores"]:
+        raise ValueError("Task store is outside the confirmed checkout upgrade inventory")
+
+
 def execute_task(args, state, current, project, contract, store):
     with checkout_execution(current) as (shared, pending):
         if not args.reconcile:
-            upgrade = upgrade_record(shared)
-            if upgrade is None:
-                raise ValueError("Checkout upgrade required. Confirm the complete task-store inventory")
-            if "inventory" in upgrade:
-                raise ValueError("Checkout upgrade is pending. Validate the complete pending inventory")
-            if store_identity(store) not in upgrade["stores"]:
-                raise ValueError("Task store is outside the confirmed checkout upgrade inventory")
+            require_enrolled(shared, store)
         return run_locked(args, state, current, project, contract, store, shared, pending)
+
+
+@contextmanager
+def host_checkout(current, store):
+    with checkout_execution(current, existing=True) as (shared, pending):
+        require_enrolled(shared, store)
+        if pending is not None:
+            raise ValueError("Unresolved checkout execution requires reconciliation before host verification")
+        yield
 
 
 def run_locked(args, state, current, project, contract, store, shared, pending):
@@ -465,15 +478,9 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             raise ValueError("The approved check already has current passing evidence")
         if args.register_check not in checks:
             raise ValueError("Expected an approved check identifier")
-        entry, log = register_check(state, current, contract, phase, lock, args.register_check, args.timeout)
+        entry, log = register_check(state, current, contract, phase, lock, args.register_check, args.timeout, host=True)
         checkpoint(operator="register-check")
-        return report("run_registered_check", handoff={
-            "check_id": entry["check_id"], "attempt_id": entry["attempt_id"],
-            "receipt": entry["receipt"], "log": str(log),
-            "timeout_seconds": entry["timeout_seconds"],
-            "command": host_check_command(root, state["contract"], entry, log,
-                                          contract.checks[entry["check_id"]]),
-        })
+        return report("run_registered_check", handoff=verification_handoff(root, state, contract, entry, log, lock))
 
     if interactive_started:
         if args.allow_inference:
@@ -602,24 +609,107 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     return report(finish=True, changed=changed)
 
 
-def register_check(state, current, contract, phase, lock, check, timeout_seconds):
+def register_check(state, current, contract, phase, lock, check, timeout_seconds, *, host=False):
     folder = lock.path.parent / ("check-" + uuid4().hex)
     with directory(folder, current.root_identity, create=True):
         pass
     entry = task.register_attempt(state, current, contract, phase, check, folder / "receipt.json",
-                                  timeout_seconds=DEFAULT_TIMEOUT if timeout_seconds is None else timeout_seconds)
+                                  timeout_seconds=DEFAULT_TIMEOUT if timeout_seconds is None else timeout_seconds,
+                                  registration_state=current.state_id if host else None)
     log = folder / "check.log"
     state["history"].append(str(log))
     state["next_action"] = "resolve_verification"
     return entry, log
 
 
-def host_check_command(root, contract_path, entry, log, argv):
+def recover_check_handoff(state, current, contract, store, check, confirmed_state):
+    with host_checkout(current, store):
+        entry, log, _ = unused_host_attempt(state, current, store[0], check, confirmed_state)
+        return verification_handoff(current.root, state, contract, entry, log, store[0], confirmed_state)
+
+
+def managed_host_receipt(receipt):
+    return receipt is not None and receipt.name == "receipt.json" and bool(
+        re.fullmatch(r"check-[a-f0-9]{32}", receipt.parent.name)
+    )
+
+
+def unused_host_attempt(state, current, lock, check, confirmed_state):
+    entry = next((item for item in reversed(state["attempts"]) if item["check_id"] == check), None)
+    if entry is None or "timeout_seconds" not in entry or "result" in entry:
+        raise ValueError("No unused registered host verification handoff for this check")
+    receipt = Path(entry["receipt"])
+    log = receipt.with_name("check.log")
+    if (not managed_host_receipt(receipt) or receipt.parent.parent != lock.path.parent
+            or str(log) not in state["history"]):
+        raise ValueError("Attempt was not registered as a host verification handoff")
+    for path in (receipt, log):
+        with artifact(path, current.root_identity) as item:
+            item.require_absent()
+    registered = entry.get("registration_state")
+    if registered is None:
+        if confirmed_state is None:
+            raise ValueError("Legacy registration lacks workspace binding. Obtain operator confirmation of the current fingerprint")
+        expected = confirmed_state
+    else:
+        if confirmed_state is not None:
+            raise ValueError("A workspace-bound registration cannot be overridden")
+        expected = registered
+    if current.state_id != expected:
+        raise ValueError("Workspace differs from the registered or explicitly confirmed verification state")
+    return entry, log, expected
+
+
+@contextmanager
+def host_verification(args, argv, timeout):
+    current = workspace_snapshot(args.project)
+    project = {"project": str(current.root), "root_identity": list(current.root_identity)}
+    task_key = hashlib.sha256(args.task_id.encode("utf-8")).hexdigest()
+    with memory.store_directory(args.task_store, project, create=False, nonblocking=True, init_lock=False) as store:
+        lock, stream = store
+        with host_checkout(current, store):
+            location = Artifact(lock.path.parent / (task_key + ".json"), lock.parent_fd, lock.excluded)
+            state = task.load_state(location)
+            contract_path = artifact_path(args.contract)
+            if str(contract_path) != state.get("contract"):
+                raise ValueError("Host handoff contract path differs from the task registration")
+            contract = load_contract(contract_path, current)
+            if contract.task_id != args.task_id:
+                raise ValueError("Host handoff task differs from the approved contract")
+            binding = {**project, "id": task_key, "task_id": args.task_id}
+            phase = task.validate_state(state, binding, current, contract)
+            if task.assess(state, current, contract, phase)[1] != "resolve_verification":
+                raise ValueError("Host verification requires the verification phase")
+            entry, log, expected = unused_host_attempt(
+                state, current, lock, args.check_id, args.confirm_legacy_state,
+            )
+            if (entry["attempt_id"] != args.attempt_id or entry["receipt"] != str(artifact_path(args.receipt))
+                    or log != artifact_path(args.log) or entry["timeout_seconds"] != timeout
+                    or contract.checks[args.check_id] != argv):
+                raise ValueError("Host handoff differs from the latest registered verification attempt")
+            lock.verify(stream)
+            yield expected
+
+
+def verification_handoff(root, state, contract, entry, log, lock, confirmed_state=None):
+    check = entry["check_id"]
     controller_root = Path(__file__).resolve().parents[2]
     command = [
         sys.executable, str(controller_root / "aiauto_local.py"), "--project", str(root),
-        "--contract", contract_path, "--check-id=" + entry["check_id"],
+        "--contract", state["contract"], "--check-id=" + check,
         "--attempt-id", entry["attempt_id"], "--receipt", entry["receipt"],
         "--log", str(log), "--timeout", str(entry["timeout_seconds"]),
+        "--task-id=" + state["task_id"], "--task-store", str(lock.path.parent.parent),
     ]
-    return join([*command, "--", *argv])
+    if confirmed_state is not None:
+        command.extend(("--confirm-legacy-state", confirmed_state))
+    result = {
+        "check_id": check, "attempt_id": entry["attempt_id"],
+        "receipt": entry["receipt"], "log": str(log),
+        "timeout_seconds": entry["timeout_seconds"],
+        "registration_state": entry.get("registration_state"),
+        "command": join([*command, "--", *contract.checks[check]]),
+    }
+    if confirmed_state is not None:
+        result["confirmed_legacy_state"] = confirmed_state
+    return result

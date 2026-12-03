@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import nullcontext
 
 from pathlib import Path
 
@@ -23,6 +24,10 @@ def main(*, streaming=False, standalone=False):
     parser.add_argument("--contract", type=Path, action=SetOnce)
     parser.add_argument("--attempt-id", action=SetOnce)
     parser.add_argument("--timeout", type=parse_timeout, action=SetOnce)
+    if streaming:
+        parser.add_argument("--task-id", action=SetOnce)
+        parser.add_argument("--task-store", type=Path, action=SetOnce)
+        parser.add_argument("--confirm-legacy-state", action=SetOnce)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
@@ -32,6 +37,19 @@ def main(*, streaming=False, standalone=False):
     timeout = args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
     if not command:
         parser.error("Command required")
+
+    from adapters.codex.task_execution import host_verification, managed_host_receipt
+
+    task_id = getattr(args, "task_id", None)
+    guard = nullcontext()
+    if task_id is not None:
+        if not all((task_id, args.task_store, args.contract, args.receipt, args.attempt_id)):
+            parser.error("Registered host verification requires task, store, contract, receipt and attempt")
+        guard = host_verification(args, tuple(command), timeout)
+    elif (getattr(args, "task_store", None) is not None
+          or getattr(args, "confirm_legacy_state", None) is not None
+          or (args.attempt_id is not None and managed_host_receipt(args.receipt))):
+        parser.error("Managed host verification requires the registered task and store")
 
     cancellation = Cancellation()
     previous = {signum: signal.signal(signum, cancellation.request)
@@ -46,11 +64,13 @@ def main(*, streaming=False, standalone=False):
             blocking = os.get_blocking(output_fd)
             os.set_blocking(output_fd, False)
         try:
-            result = collect(
-                args.project, args.check_id, tuple(command), args.log, timeout,
-                receipt_path=args.receipt, contract_path=args.contract,
-                output_fd=output_fd, cancellation=cancellation, attempt_id=args.attempt_id,
-            )
+            with guard as expected_state:
+                result = collect(
+                    args.project, args.check_id, tuple(command), args.log, timeout,
+                    receipt_path=args.receipt, contract_path=args.contract,
+                    output_fd=output_fd, cancellation=cancellation, attempt_id=args.attempt_id,
+                    expected_state=expected_state,
+                )
         finally:
             if output_fd is not None:
                 os.set_blocking(output_fd, blocking)

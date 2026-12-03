@@ -345,12 +345,56 @@ store on resume. Approved memory is retrieved from the persistent project
 memory namespace, using the default store or an explicit `--memory-store`.
 Existing approved memory can be reused across tasks for that checkout.
 
-For host-only verification, Codex registers the approved check and presents
-one shell command. Run it in the authorized host terminal and tell Codex when the
-run finishes. The receipt is written directly to the shared task artifacts.
-The host needs the same controller, executable, checkout, and artifact paths.
-Codex resumes from the registered attempt without transferring logs, and the
-gate revalidates the receipt against the current checkout.
+Keep lifecycle operations in the active conversation. When a controller
+operation falls outside its sandbox, use the client's one-time approval
+request for that exact approved command and working directory if the client
+and active policy support it. Approval of the task and check comes before
+the separate execution permission. Keep the workspace sandbox for routine
+work. These steps require no prefix allow rules or persistent services.
+[Codex sandbox and approval settings](https://learn.chatgpt.com/docs/sandboxing)
+
+For host-only checks, register the check with its approved timeout and pass
+`verification.command` verbatim to the client execution tool. Use one-time
+host approval only where needed. When that mechanism is unavailable, retain
+the authorized host-terminal handoff. A denied approval is an execution
+blocker and must remain visible. Stop that action without registering a
+replacement or treating the denial as a product test result.
+
+If a lifecycle or registration response is lost, read `task status` before
+repeating anything. Once the operator or tool confirms the command is no
+longer in flight, `task status --show-handoff CHECK` can recover the exact
+latest managed host command if it has no log, receipt, or recorded result.
+Recovery preserves the attempt and its budget. If a valid receipt already
+exists, use `advance` to ingest it. A log without a receipt can indicate
+interrupted execution. Preserve it and follow the existing recovery
+procedure after checking for live processes. Continue to require explicit
+reconciliation for abandoned implementation ownership.
+
+New managed host attempts bind `registration_state` in the task record
+and use a `workspace.` attempt ID. The bridge checks the latest
+registration and holds the task-store and checkout coordination locks,
+in that order, through verification. Recovery and execution reject
+a different workspace fingerprint or a pending checkout reservation.
+The receipt carries the fingerprint in its existing `before_state`.
+The collector checks the workspace again just before launching and after
+verification. These checks do not freeze files or detect all transient
+changes by processes outside the controller's locks.
+
+An unused A9.3 managed registration has no historical registration
+fingerprint. Before reissuing it, show the current `assessment.state_id`
+from `task status` and obtain explicit operator confirmation to run that
+existing attempt against that state. Then run:
+
+```sh
+task status --show-handoff CHECK --confirm-legacy-state FULL_FINGERPRINT
+```
+
+Execute the recovered command verbatim. It carries the confirmed state
+without changing the original attempt record. Use the same compatible
+controller for execution and ingestion. A9.3 can read its legacy records
+and receipts. It cannot consume records containing newly workspace-bound
+attempts or enforce the candidate's host guards on old commands.
+
 
 Before starting implementation, inspect `task status` for a STARTED
 interactive attempt. Its continuing owning session should use plain

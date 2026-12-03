@@ -24,6 +24,7 @@ from core.quality.receipt import (
     valid_argv,
     valid_timeout,
     timeout_bound,
+    workspace_bound,
     write_receipt,
 )
 
@@ -155,7 +156,7 @@ def execute(argv, root, stream, timeout, output_fd, cancellation):
 def collect(
     project, check_id, argv, log_path, timeout=DEFAULT_TIMEOUT, *,
     receipt_path=None, contract_path=None, output_fd=None, cancellation=None,
-    attempt_id=None,
+    attempt_id=None, expected_state=None,
 ):
     if not isinstance(check_id, str) or not check_id.strip():
         raise ValueError("Invalid check identifier")
@@ -168,6 +169,8 @@ def collect(
         cancellation = Cancellation()
 
     before = workspace_snapshot(project)
+    if expected_state is not None and before.state_id != expected_state:
+        raise ValueError("Workspace differs from the authorized verification state")
     contract = None
     if contract_path is not None:
         contract = load_contract(contract_path, before)
@@ -177,8 +180,9 @@ def collect(
             raise ValueError("Check identifier and arguments must match the contract")
 
     bound_timeout = timeout if timeout_bound(attempt_id) else None
+    registered = expected_state if workspace_bound(attempt_id) else None
     if attempt_id is not None and (
-        contract is None or not matches_attempt(attempt_id, before, contract, check_id, bound_timeout)
+        contract is None or not matches_attempt(attempt_id, before, contract, check_id, bound_timeout, registered)
     ):
         raise ValueError("Attempt identity must match the project, contract, check and timeout")
 
@@ -200,6 +204,8 @@ def collect(
             receipt.require_absent()
         timestamp = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
+        if expected_state is not None and workspace_snapshot(before.root) != before:
+            raise ValueError("Workspace changed before verification launch")
         code, status, reason = execute(
             argv, before.root, stream, timeout, output_fd, cancellation,
         )

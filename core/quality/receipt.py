@@ -23,7 +23,8 @@ LIMITATIONS = (
 SCHEMA_VERSION = 2
 DEFAULT_TIMEOUT = 120
 TIMEOUT_PREFIX = "timeout."
-ATTEMPT_ID = re.compile(r"(?:timeout\.)?([0-9a-f]{32})\.[0-9a-f]{64}")
+WORKSPACE_PREFIX = "workspace."
+ATTEMPT_ID = re.compile(r"(?:(?:timeout|workspace)\.)?([0-9a-f]{32})\.[0-9a-f]{64}")
 
 
 def valid_timeout(value):
@@ -49,7 +50,11 @@ def parse_timeout(value):
 
 
 def timeout_bound(attempt_id):
-    return isinstance(attempt_id, str) and attempt_id.startswith(TIMEOUT_PREFIX)
+    return isinstance(attempt_id, str) and attempt_id.startswith((TIMEOUT_PREFIX, WORKSPACE_PREFIX))
+
+
+def workspace_bound(attempt_id):
+    return isinstance(attempt_id, str) and attempt_id.startswith(WORKSPACE_PREFIX)
 
 
 @dataclass(frozen=True)
@@ -77,7 +82,7 @@ class Receipt:
     timeout_seconds: float | None = None
 
 
-def attempt_identity(nonce, current, contract, check_id, timeout_seconds=None):
+def attempt_identity(nonce, current, contract, check_id, timeout_seconds=None, registration_state=None):
     if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
         raise ValueError("Invalid attempt nonce")
     binding = (nonce, str(current.root), current.root_identity,
@@ -86,18 +91,28 @@ def attempt_identity(nonce, current, contract, check_id, timeout_seconds=None):
         if not valid_timeout(timeout_seconds):
             raise ValueError("Invalid verification timeout")
         binding += (float(timeout_seconds),)
+    if registration_state is not None:
+        if timeout_seconds is None or not valid_state(registration_state):
+            raise ValueError("Invalid registered workspace state")
+        binding += (registration_state,)
     digest = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode("ascii"))
     prefix = TIMEOUT_PREFIX if timeout_seconds is not None else ""
+    if registration_state is not None:
+        prefix = WORKSPACE_PREFIX
     return f"{prefix}{nonce}.{digest.hexdigest()}"
 
 
-def matches_attempt(value, current, contract, check_id, timeout_seconds=None):
+def matches_attempt(value, current, contract, check_id, timeout_seconds=None, registration_state=None):
     if not isinstance(value, str) or timeout_bound(value) != (timeout_seconds is not None):
+        return False
+    if workspace_bound(value) != (registration_state is not None):
+        return False
+    if registration_state is not None and not valid_state(registration_state):
         return False
     match = ATTEMPT_ID.fullmatch(value)
     if not match or (timeout_seconds is not None and not valid_timeout(timeout_seconds)):
         return False
-    return value == attempt_identity(match[1], current, contract, check_id, timeout_seconds)
+    return value == attempt_identity(match[1], current, contract, check_id, timeout_seconds, registration_state)
 
 
 def write_receipt(destination, receipt):
@@ -250,7 +265,8 @@ def validate_receipt(path, current: WorkspaceSnapshot, contract=None, *, attempt
     if item.attempt_id is not None and contract is None:
         return None, "attempt_contract_required"
     if item.attempt_id is not None and contract is not None:
-        if not matches_attempt(item.attempt_id, current, contract, item.check_id, item.timeout_seconds):
+        registered = item.before_state if workspace_bound(item.attempt_id) else None
+        if not matches_attempt(item.attempt_id, current, contract, item.check_id, item.timeout_seconds, registered):
             return None, "invalid_attempt_binding"
     if item.after_state is None:
         return None, "state_unavailable"

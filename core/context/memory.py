@@ -104,7 +104,7 @@ class SourceChanged(ValueError):
 
 
 @contextmanager
-def store_directory(path, project, *, create, nonblocking=False):
+def store_directory(path, project, *, create, nonblocking=False, init_lock=True):
     excluded = tuple(project["root_identity"])
     namespace = hashlib.sha256(encode(project)).hexdigest()
     path = artifact_path(path) / namespace
@@ -117,11 +117,12 @@ def store_directory(path, project, *, create, nonblocking=False):
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
             raise ValueError("Memory directory must be private and developer-controlled")
         lock = Artifact(path / ".lock", fd, excluded)
-        try:
-            with lock.open(create=True):
+        if init_lock:
+            try:
+                with lock.open(create=True):
+                    pass
+            except FileExistsError:
                 pass
-        except FileExistsError:
-            pass
         with lock.open(verify_on_close=False) as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
             lock.verify(stream)
