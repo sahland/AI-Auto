@@ -21,6 +21,35 @@ LIMITATIONS = (
     "Receipts are developer-controlled local records without authentication.",
 )
 SCHEMA_VERSION = 2
+DEFAULT_TIMEOUT = 120
+TIMEOUT_PREFIX = "timeout."
+ATTEMPT_ID = re.compile(r"(?:timeout\.)?([0-9a-f]{32})\.[0-9a-f]{64}")
+
+
+def valid_timeout(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return False
+    return 0 < seconds < math.inf and seconds == value
+
+
+def parse_timeout(value):
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Expected a positive finite timeout in seconds") from None
+    if isinstance(value, bool) or not valid_timeout(timeout) or (
+        type(value) is int and timeout != value
+    ):
+        raise ValueError("Expected a positive finite timeout in seconds")
+    return timeout
+
+
+def timeout_bound(attempt_id):
+    return isinstance(attempt_id, str) and attempt_id.startswith(TIMEOUT_PREFIX)
 
 
 @dataclass(frozen=True)
@@ -45,29 +74,37 @@ class Receipt:
     log_identity: tuple[int, int, int]
     contract_digest: str | None = None
     attempt_id: str | None = None
+    timeout_seconds: float | None = None
 
 
-def attempt_identity(nonce, current, contract, check_id):
+def attempt_identity(nonce, current, contract, check_id, timeout_seconds=None):
     if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
         raise ValueError("Invalid attempt nonce")
     binding = (nonce, str(current.root), current.root_identity,
                contract.task_id, contract.digest, check_id)
+    if timeout_seconds is not None:
+        if not valid_timeout(timeout_seconds):
+            raise ValueError("Invalid verification timeout")
+        binding += (float(timeout_seconds),)
     digest = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode("ascii"))
-    return f"{nonce}.{digest.hexdigest()}"
+    prefix = TIMEOUT_PREFIX if timeout_seconds is not None else ""
+    return f"{prefix}{nonce}.{digest.hexdigest()}"
 
 
-def matches_attempt(value, current, contract, check_id):
-    return (
-        isinstance(value, str)
-        and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", value) is not None
-        and value == attempt_identity(value.split(".")[0], current, contract, check_id)
-    )
+def matches_attempt(value, current, contract, check_id, timeout_seconds=None):
+    if not isinstance(value, str) or timeout_bound(value) != (timeout_seconds is not None):
+        return False
+    match = ATTEMPT_ID.fullmatch(value)
+    if not match or (timeout_seconds is not None and not valid_timeout(timeout_seconds)):
+        return False
+    return value == attempt_identity(match[1], current, contract, check_id, timeout_seconds)
 
 
 def write_receipt(destination, receipt):
     data = asdict(receipt)
-    if data["attempt_id"] is None:
-        del data["attempt_id"]
+    for optional in ("attempt_id", "timeout_seconds"):
+        if data[optional] is None:
+            del data[optional]
     with destination.open(create=True) as stream:
         stream.write(json.dumps(data, separators=(",", ":")).encode("ascii"))
         stream.write(b"\n")
@@ -171,8 +208,10 @@ def read_receipt(path, excluded):
         and (item.attempt_id is None or (
             valid_state(item.contract_digest)
             and isinstance(item.attempt_id, str)
-            and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", item.attempt_id)
+            and ATTEMPT_ID.fullmatch(item.attempt_id)
         ))
+        and (("timeout_seconds" in data) == timeout_bound(item.attempt_id))
+        and ("timeout_seconds" not in data or valid_timeout(item.timeout_seconds))
         and valid_timestamp(item.started_at)
         and type(item.duration_seconds) in (int, float)
         and 0 <= item.duration_seconds < math.inf
@@ -208,8 +247,10 @@ def validate_receipt(path, current: WorkspaceSnapshot, contract=None, *, attempt
             return None, "unbound_attempt"
         if item.attempt_id != attempt_id:
             return None, "wrong_attempt"
+    if item.attempt_id is not None and contract is None:
+        return None, "attempt_contract_required"
     if item.attempt_id is not None and contract is not None:
-        if not matches_attempt(item.attempt_id, current, contract, item.check_id):
+        if not matches_attempt(item.attempt_id, current, contract, item.check_id, item.timeout_seconds):
             return None, "invalid_attempt_binding"
     if item.after_state is None:
         return None, "state_unavailable"

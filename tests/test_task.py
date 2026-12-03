@@ -91,7 +91,7 @@ class TaskTests(unittest.TestCase):
         with subprocess.Popen([
             sys.executable, "-m", "aiauto_check",
             *map(str, self.collector_args(receipt, attempt_id)),
-            "--timeout", "10", "--", *self.command,
+            "--", *self.command,
         ], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as check:
             deadline = time.monotonic() + 5
             while not self.ready.exists() and check.poll() is None and time.monotonic() < deadline:
@@ -742,6 +742,149 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertEqual(observed["unverified_tokens"]["total_tokens"], 1100)
         self.assertNotIn(str(rollout), json.dumps(self.task("status")))
 
+    def test_approved_timeout_host_retry_and_binding(self):
+        import shlex
+
+        command = [sys.executable, "-c", "import time; time.sleep(0.35)",
+                   "exact argv: é '$x'\nnext"]
+        data = json.loads(self.contract.read_bytes())
+        data["checks"]["tests"] = command
+        self.contract.write_text(json.dumps(data))
+        self.prepare()
+        self.advance("--complete", "IMPLEMENT", code=2)
+
+        def register(timeout):
+            handoff = self.advance("--register-check", "tests", "--timeout", timeout,
+                                   code=2)["verification"]
+            argv = shlex.split(handoff["command"])
+            self.assertEqual(argv[argv.index("--") + 1:], command)
+            self.assertEqual(float(argv[argv.index("--timeout") + 1]), timeout)
+            self.assertEqual(handoff["timeout_seconds"], timeout)
+            return handoff, argv
+
+        short, argv = register(0.1)
+        altered = argv.copy()
+        altered[altered.index("--timeout") + 1] = "3"
+        self.assertNotEqual(subprocess.run(altered, capture_output=True).returncode, 0)
+        self.assertFalse(Path(short["receipt"]).exists())
+        self.assertFalse(Path(short["log"]).exists())
+        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 1)
+        self.assertEqual(self.task("status")["checks"]["tests"], "check_timed_out")
+        self.assertEqual(self.task("economics")["verification_attempts"][0]["status"], "TIMEOUT")
+
+        long, argv = register(3)
+        self.assertNotEqual(short["attempt_id"], long["attempt_id"])
+        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0)
+        path = Path(long["receipt"])
+        original = path.read_bytes()
+        evidence = ("evidence", "--project", self.project, "--receipt", path)
+        self.assertEqual(json.loads(self.cli(*evidence, "--contract", self.contract))["status"], "VALID")
+        wrong_contract = self.base / "wrong-contract.json"
+        wrong_contract.write_text(json.dumps(data | {"task_id": "wrong-task"}))
+        self.assertEqual(json.loads(self.cli(*evidence, "--contract", wrong_contract, code=1))["reason"],
+                         "wrong_contract")
+        modified = json.loads(original)
+        del modified["timeout_seconds"]
+        modified["attempt_id"] = modified["attempt_id"].removeprefix("timeout.")
+        path.write_text(json.dumps(modified))
+        self.assertEqual(json.loads(self.cli(*evidence, code=1)),
+                         {"status": "REJECTED", "reason": "attempt_contract_required"})
+        self.assertEqual(json.loads(self.cli(*evidence, "--contract", self.contract, code=1))["reason"],
+                         "invalid_attempt_binding")
+        self.assertEqual(self.task("status")["checks"]["tests"], "wrong_attempt")
+
+        path.write_bytes(original)
+        self.assertEqual(json.loads(self.cli(*evidence, code=1)),
+                         {"status": "REJECTED", "reason": "attempt_contract_required"})
+
+        for value in (10**400, True, 0, -1, "invalid", float("nan"), float("inf"), None):
+            with self.subTest(receipt_timeout=value):
+                path.write_text(json.dumps(json.loads(original) | {"timeout_seconds": value}))
+                self.assertEqual(self.task("status")["checks"]["tests"], "malformed_receipt")
+        missing = json.loads(original)
+        del missing["timeout_seconds"]
+        path.write_text(json.dumps(missing))
+        self.assertEqual(self.task("status")["checks"]["tests"], "malformed_receipt")
+        path.write_text(json.dumps(json.loads(original) | {"timeout_seconds": 4}))
+        self.assertEqual(self.task("status")["checks"]["tests"], "invalid_attempt_binding")
+        path.write_bytes(original)
+        self.assertEqual(self.advance()["outcome"], "ACCEPTED")
+
+    def test_local_timeout_and_invalid_budget_leave_attempt_history_intact(self):
+        self.prepare()
+        self.advance("--complete", "IMPLEMENT", code=2)
+        before = self.task("status")
+        for value in ("0", "-1", "nan", "inf", "1e999", "invalid", str(10**400)):
+            with self.subTest(value=value):
+                self.cli(*self.task_args("advance", "--verify-local", "--timeout", value), code=2)
+                self.cli(*self.task_args("advance", "--register-check", "tests", "--timeout", value), code=2)
+        self.cli(*self.task_args("advance", "--timeout", "3"), code=2)
+        self.assertEqual(self.task("status"), before)
+        self.assertEqual(self.advance("--verify-local", "--timeout", 3)["outcome"], "ACCEPTED")
+        attempt, = self.task("economics")["verification_attempts"]
+        self.assertEqual(attempt["timeout_seconds"], 3)
+        self.assertEqual(attempt["current_evidence"], "PASS")
+
+    def test_malformed_timeout_metadata_fails_closed(self):
+        self.prepare()
+        self.advance("--complete", "IMPLEMENT", code=2)
+        handoff = self.advance("--register-check", "tests", code=2)["verification"]
+        path, = self.store.rglob("*.json")
+        original = path.read_bytes()
+        for value in (10**400, True, 0, -1, "invalid", float("nan"), float("inf"), None):
+            with self.subTest(value=value):
+                row = json.loads(original)
+                row["attempts"][0]["timeout_seconds"] = value
+                path.write_text(json.dumps(row))
+                self.assertEqual(self.task("status", code=2)["outcome"], "BLOCKED")
+                self.assertFalse(Path(handoff["log"]).exists())
+        row = json.loads(original)
+        row["attempts"][0].pop("timeout_seconds", None)
+        path.write_text(json.dumps(row))
+        self.assertEqual(self.task("status", code=2)["outcome"], "BLOCKED")
+        path.write_bytes(original)
+
+    def test_legacy_unbound_timeout_record_and_receipt_still_work(self):
+        from core.quality.contract import load_contract
+        from core.quality.fingerprint import workspace_snapshot
+        from core.quality.receipt import attempt_identity
+
+        self.prepare()
+        self.advance("--complete", "IMPLEMENT", code=2)
+        handoff = self.advance("--register-check", "tests", code=2)["verification"]
+        path, = self.store.rglob("*.json")
+        row = json.loads(path.read_bytes())
+        current = workspace_snapshot(self.project)
+        contract = load_contract(self.contract, current)
+        legacy = attempt_identity("0" * 32, current, contract, "tests")
+        row["attempts"][0]["attempt_id"] = legacy
+        del row["attempts"][0]["timeout_seconds"]
+        path.write_text(json.dumps(row))
+        self.cli(*TaskTests.collector_args(self, Path(handoff["receipt"]), legacy),
+                 "--timeout", "3", "--", *self.command, module="aiauto_check")
+        receipt = json.loads(Path(handoff["receipt"]).read_bytes())
+        self.assertNotIn("timeout_seconds", receipt)
+        evidence = ("evidence", "--project", self.project, "--receipt", handoff["receipt"])
+        self.assertEqual(json.loads(self.cli(*evidence, "--contract", self.contract))["status"], "VALID")
+        self.assertEqual(json.loads(self.cli(*evidence, code=1)),
+                         {"status": "REJECTED", "reason": "attempt_contract_required"})
+        self.assertEqual(self.advance()["outcome"], "ACCEPTED")
+
+    def test_universal_work_skill_only_recommends_an_approved_budget(self):
+        skill = (Path(__file__).resolve().parents[1] / "core/skills/aiauto-work/SKILL.md").read_text()
+        self.assertIn("obtain approval for `--timeout SECONDS`", skill)
+        for project_detail in ("FullBuy", "Gradle", "900"):
+            self.assertNotIn(project_detail, skill)
+
+    def test_local_verification_honors_short_timeout(self):
+        self.prepare()
+        self.advance("--complete", "IMPLEMENT", code=2)
+        self.pause.touch()
+        result = self.advance("--verify-local", "--timeout", 0.25, code=2)
+        self.assertEqual(result["checks"]["tests"], "check_timed_out")
+        attempt, = self.task("economics")["verification_attempts"]
+        self.assertEqual((attempt["timeout_seconds"], attempt["status"]), (0.25, "TIMEOUT"))
+
     def test_daily_integration_smoke(self):
         quoted_contract = self.base / "approved 'contract' $(fixture).json"
         self.contract.rename(quoted_contract)
@@ -767,6 +910,17 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertEqual(self.advance("--complete", "IMPLEMENT", code=2)["next_action"],
                          "verify_locally")
         handoff = self.advance("--register-check", "tests", code=2)["verification"]
+        self.assertEqual(handoff["timeout_seconds"], 120)
+        import shlex
+        argv = shlex.split(handoff["command"])
+        index = argv.index("--timeout") + 1
+        self.assertEqual(float(argv[index]), 120)
+        self.assertEqual(self.task("status")["attempts"][0]["timeout_seconds"], 120)
+        argv[index] = "1"
+        rejected = subprocess.run(argv, capture_output=True)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertFalse(Path(handoff["log"]).exists())
+        self.assertFalse(Path(handoff["receipt"]).exists())
         local = subprocess.run(["/bin/sh", "-ec", handoff["command"]], cwd=self.base,
                                capture_output=True, text=True)
         self.assertEqual(local.returncode, 0, local.stderr)

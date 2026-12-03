@@ -21,6 +21,7 @@ def verification(entry, check_status, current, contract):
                     and receipt.project == contract.project
                     and receipt.contract_digest == contract.digest
                     and receipt.check_id == entry["check_id"]
+                    and receipt.timeout_seconds == entry.get("timeout_seconds")
                     and tuple(receipt.argv) == contract.checks[entry["check_id"]]):
                 status, duration, exit_code = (
                     receipt.status, receipt.duration_seconds, receipt.exit_code,
@@ -30,6 +31,7 @@ def verification(entry, check_status, current, contract):
     return {
         "id": entry["attempt_id"], "check": entry["check_id"], "status": status,
         "duration_seconds": duration, "exit_code": exit_code, "current_evidence": check_status,
+        "timeout_seconds": entry.get("timeout_seconds"),
     }
 
 

@@ -19,8 +19,8 @@ from core.quality.contract import load_contract, load_review
 from core.quality.fingerprint import workspace_snapshot
 from core.quality.gate import evaluate, nonempty, valid_state
 from core.quality.receipt import (
-    absolute_path, attempt_identity, matches_attempt, read_json_object,
-    valid_timestamp, validate_receipt,
+    DEFAULT_TIMEOUT, absolute_path, attempt_identity, matches_attempt, read_json_object,
+    parse_timeout, valid_timeout, valid_timestamp, validate_receipt,
 )
 
 
@@ -99,13 +99,15 @@ def validate_state(state, binding, current, contract):
     for attempt in state["attempts"]:
         if (
             not isinstance(attempt, dict)
-            or attempt.keys() - {"result", "duration_seconds"} != {"check_id", "receipt", "registered_at", "attempt_id"}
+            or attempt.keys() - {"result", "duration_seconds", "timeout_seconds"} != {"check_id", "receipt", "registered_at", "attempt_id"}
             or not isinstance(attempt["check_id"], str)
             or attempt["check_id"] not in contract.checks
             or not absolute_path(attempt["receipt"])
             or attempt["receipt"] in paths
             or not valid_timestamp(attempt["registered_at"])
-            or not matches_attempt(attempt["attempt_id"], current, contract, attempt["check_id"])
+            or ("timeout_seconds" in attempt and not valid_timeout(attempt["timeout_seconds"]))
+            or not matches_attempt(attempt["attempt_id"], current, contract, attempt["check_id"],
+                                   attempt.get("timeout_seconds"))
             or attempt["attempt_id"] in identities
             or not duration(attempt.get("duration_seconds"))
         ):
@@ -227,9 +229,11 @@ def reference(path, current, *, absent=False):
         return str(item.path)
 
 
-def register_attempt(state, current, contract, phase, check, receipt):
+def register_attempt(state, current, contract, phase, check, receipt, *, timeout_seconds=DEFAULT_TIMEOUT):
     if check not in contract.checks or "VERIFY" not in (*phase.completed, phase.next_phase):
         raise ValueError("Attempt must be an approved check at or after VERIFY")
+    if not valid_timeout(timeout_seconds):
+        raise ValueError("Invalid verification timeout")
     path = reference(receipt, current, absent=True)
     if any(item["receipt"] == path for item in state["attempts"]):
         raise ValueError("Use a new receipt path for each attempt")
@@ -238,8 +242,9 @@ def register_attempt(state, current, contract, phase, check, receipt):
         archive_attempt(previous, current, contract)
     entry = {
         "check_id": check, "receipt": path,
-        "attempt_id": attempt_identity(uuid4().hex, current, contract, check),
+        "attempt_id": attempt_identity(uuid4().hex, current, contract, check, timeout_seconds),
         "registered_at": datetime.now(timezone.utc).isoformat(),
+        "timeout_seconds": timeout_seconds,
     }
     state["attempts"].append(entry)
     state["last_decision"] = None
@@ -469,6 +474,12 @@ def default_store():
 
 def task_command(args):
     try:
+        if getattr(args, "timeout", None) is not None and (
+            not valid_timeout(args.timeout) or bool(args.register_check) == args.verify_local
+            or args.allow_inference or args.reconcile or args.usage
+            or args.complete or args.review or args.interactive
+        ):
+            raise ValueError("--timeout requires --register-check or --verify-local without another action")
         current = workspace_snapshot(args.project)
         project = {"project": str(current.root), "root_identity": list(current.root_identity)}
         if args.task_action == "upgrade":
@@ -546,11 +557,12 @@ def add_task_command(commands, singleton):
         execute.set_defaults(task_action="execute", daily=name == "advance",
                              memory_action="retrieve", tag=[],
                              complete=None, review=None, interactive=None,
-                             register_check=None, verify_local=name == "execute")
+                             register_check=None, verify_local=name == "execute", timeout=None)
         if name == "advance":
             operations.add_argument("--complete", action=singleton)
             operations.add_argument("--review", type=Path, action=singleton)
             operations.add_argument("--interactive", choices=("start", "failed"), action=singleton)
             operations.add_argument("--register-check", action=singleton, metavar="CHECK")
+            execute.add_argument("--timeout", type=parse_timeout, action=singleton, metavar="SECONDS")
             execute.add_argument("--verify-local", action="store_true",
                                  help="Run approved checks using this host's permissions")

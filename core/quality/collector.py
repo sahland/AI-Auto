@@ -16,11 +16,14 @@ from core.quality.fingerprint import FINGERPRINT_VERSION, workspace_snapshot
 from core.quality.gate import Evidence
 from core.quality.receipt import (
     SCHEMA_VERSION,
+    DEFAULT_TIMEOUT,
     LIMITATIONS,
     Receipt,
     log_digest,
     matches_attempt,
     valid_argv,
+    valid_timeout,
+    timeout_bound,
     write_receipt,
 )
 
@@ -32,6 +35,7 @@ class CheckResult:
     elapsed_seconds: float
     log_sha256: str
     reason: str
+    status: str
 
 
 class CheckCancelled(Exception):
@@ -149,7 +153,7 @@ def execute(argv, root, stream, timeout, output_fd, cancellation):
 
 
 def collect(
-    project, check_id, argv, log_path, timeout=120, *,
+    project, check_id, argv, log_path, timeout=DEFAULT_TIMEOUT, *,
     receipt_path=None, contract_path=None, output_fd=None, cancellation=None,
     attempt_id=None,
 ):
@@ -157,7 +161,7 @@ def collect(
         raise ValueError("Invalid check identifier")
     if not isinstance(argv, tuple) or not valid_argv(argv):
         raise ValueError("Expected explicit command arguments")
-    if type(timeout) is not int or timeout <= 0:
+    if not valid_timeout(timeout):
         raise ValueError("Invalid timeout")
 
     if cancellation is None:
@@ -172,10 +176,11 @@ def collect(
         if contract.checks.get(check_id) != argv:
             raise ValueError("Check identifier and arguments must match the contract")
 
+    bound_timeout = timeout if timeout_bound(attempt_id) else None
     if attempt_id is not None and (
-        contract is None or not matches_attempt(attempt_id, before, contract, check_id)
+        contract is None or not matches_attempt(attempt_id, before, contract, check_id, bound_timeout)
     ):
-        raise ValueError("Attempt identity must match the project, contract and check")
+        raise ValueError("Attempt identity must match the project, contract, check and timeout")
 
     with ExitStack() as stack:
         log = stack.enter_context(artifact(log_path, before.root_identity))
@@ -239,10 +244,11 @@ def collect(
                 log_identity=log_id,
                 contract_digest=contract.digest if contract else None,
                 attempt_id=attempt_id,
+                timeout_seconds=bound_timeout,
             )
 
         cancellation.commit()
         if record is not None:
             write_receipt(receipt, record)
 
-        return CheckResult(evidence, code, elapsed, digest, reason)
+        return CheckResult(evidence, code, elapsed, digest, reason, status)

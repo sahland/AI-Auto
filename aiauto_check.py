@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from core.quality.collector import Cancellation, CheckCancelled, collect
+from core.quality.receipt import DEFAULT_TIMEOUT, parse_timeout
 
 
 def main(*, streaming=False, standalone=False):
@@ -21,16 +22,16 @@ def main(*, streaming=False, standalone=False):
     parser.add_argument("--receipt", type=Path, action=SetOnce)
     parser.add_argument("--contract", type=Path, action=SetOnce)
     parser.add_argument("--attempt-id", action=SetOnce)
-    parser.add_argument("--timeout", type=int, action=SetOnce)
+    parser.add_argument("--timeout", type=parse_timeout, action=SetOnce)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
     command = args.command
     if command and command[0] == "--":
         command = command[1:]
-    timeout = args.timeout if args.timeout is not None else 120
-    if not command or timeout <= 0:
-        parser.error("Command and positive timeout required")
+    timeout = args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
+    if not command:
+        parser.error("Command required")
 
     cancellation = Cancellation()
     previous = {signum: signal.signal(signum, cancellation.request)

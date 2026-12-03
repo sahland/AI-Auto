@@ -265,6 +265,17 @@ The file is synced before rename, and the directory entry has no crash-durabilit
 guarantee. Memory is contextual data subordinate to runtime permissions,
 developer authorization, applicable instructions, and approved task requirements.
 
+## Controller identity and runtime observations
+
+Run `python3 -m aiauto doctor --expect-commit FULL_SHA` from the controller
+checkout. The expected commit comparison exits nonzero on mismatch.
+`git_clean` covers tracked changes and ordinary untracked files.
+`runtime_observations.ignored_paths` lists Git-ignored untracked paths
+separately, including potentially importable or executable files. A null
+list means the observation was unavailable. The diagnostic reads Git
+metadata and does not determine whether a file was loaded, what external
+modules or executables were used, or whether the checkout is immutable.
+
 ## Daily Codex integration
 
 Install or update the skill in the target checkout. Set `aiauto` to the
@@ -347,6 +358,22 @@ interactive attempt. Its continuing owning session should use plain
 reconcile the existing attempt before opening another with
 `task advance --interactive start`. Keep ownership with the original attempt
 until confirmed reconciliation or completion.
+
+### Verification runtime budget
+
+For a long-running check, agree on an explicit runtime budget before
+running `advance --verify-local --timeout SECONDS` or
+`advance --register-check CHECK --timeout SECONDS`. The local budget is per
+check, and the host handoff carries the selected budget. Each new attempt
+binds its budget, including the default of 120 seconds. Use the same
+compatible controller to run the handoff and validate its receipt against
+the approved contract. Every receipt carrying an attempt ID requires its
+contract, including legacy attempts without timeout binding. The standalone
+`evidence` command validates the binding against the supplied contract. Use
+`task status` to check evidence against the actual task registration. An
+older controller such as `cef7b77` rejects newly bound task attempts and
+receipts. Keep those attempts on a compatible controller
+after any rollback. Preserve original records and receipts.
 
 ### Daily recovery
 

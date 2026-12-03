@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import os
 import platform
+import re
 import subprocess
 import sys
 import tomllib
@@ -16,7 +18,7 @@ from core.execution.protocol import required_phases
 from core.execution.task import add_task_command, task_command
 from aiauto_check import SetOnce
 from core.quality.contract import load_contract, load_review
-from core.quality.fingerprint import workspace_snapshot
+from core.quality.fingerprint import git, project_root, workspace_snapshot
 from core.quality.gate import evaluate
 from core.quality.receipt import validate_receipt
 from adapters.codex.runtime import inspect_runtime
@@ -84,7 +86,45 @@ def local_command(*args):
     ).returncode
 
 
-def doctor():
+def commit_id(value):
+    if not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", value):
+        raise argparse.ArgumentTypeError("Expected a complete Git commit ID")
+    return value.lower()
+
+
+def controller_identity(expected_commit):
+    root = ROOT.resolve()
+    result = {
+        "root": str(root), "commit": None, "branch": None, "detached": None,
+        "git_clean": None, "expected_commit": expected_commit, "comparison": "UNAVAILABLE",
+        "runtime_observations": {"ignored_paths": None},
+    }
+    try:
+        project_root(root)
+        commit = git(root, "rev-parse", "--verify", "HEAD").decode("ascii").strip()
+        branch = git(root, "branch", "--show-current").decode(errors="replace").strip()
+        clean = not git(root, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return result
+
+    try:
+        ignored = git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+        result["runtime_observations"]["ignored_paths"] = sorted(
+            os.fsdecode(path) for path in ignored.split(b"\0") if path
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+
+    comparison = "NOT_REQUESTED"
+    if expected_commit is not None:
+        comparison = "MATCH" if commit == expected_commit else "MISMATCH"
+    return result | {
+        "commit": commit, "branch": branch or None, "detached": not branch,
+        "git_clean": clean, "comparison": comparison,
+    }
+
+
+def doctor(expected_commit=None):
     python_ok = sys.version_info >= (3, 11)
 
     result = {
@@ -92,6 +132,7 @@ def doctor():
         "python_supported": python_ok,
         "platform": platform.system(),
         "architecture": platform.machine(),
+        "controller": controller_identity(expected_commit),
     }
 
     try:
@@ -108,6 +149,7 @@ def doctor():
     return (
         0 if python_ok
         and result["compatibility"] == "TESTED_VERSION"
+        and (expected_commit is None or result["controller"]["comparison"] == "MATCH")
         else 2
     )
 
@@ -264,7 +306,8 @@ def main():
         required=True,
     )
 
-    commands.add_parser("doctor")
+    diagnostic = commands.add_parser("doctor")
+    diagnostic.add_argument("--expect-commit", type=commit_id, action=SetOnce)
     add_memory_command(commands)
     add_task_command(commands, SetOnce)
 
@@ -355,7 +398,7 @@ def main():
         return memory_command(args)
 
     if args.command == "doctor":
-        return doctor()
+        return doctor(args.expect_commit)
 
     if args.command == "validate":
         return validate(args.native)

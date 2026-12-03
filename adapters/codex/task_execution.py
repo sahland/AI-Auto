@@ -23,7 +23,7 @@ from core.quality.artifacts import Artifact, artifact, artifact_path, directory,
 from core.quality.collector import Cancellation, CheckCancelled, collect
 from core.quality.contract import load_contract
 from core.quality.fingerprint import workspace_snapshot
-from core.quality.receipt import read_json_object
+from core.quality.receipt import DEFAULT_TIMEOUT, read_json_object
 
 
 @contextmanager
@@ -465,11 +465,12 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             raise ValueError("The approved check already has current passing evidence")
         if args.register_check not in checks:
             raise ValueError("Expected an approved check identifier")
-        entry, log = register_check(state, current, contract, phase, lock, args.register_check)
+        entry, log = register_check(state, current, contract, phase, lock, args.register_check, args.timeout)
         checkpoint(operator="register-check")
         return report("run_registered_check", handoff={
             "check_id": entry["check_id"], "attempt_id": entry["attempt_id"],
             "receipt": entry["receipt"], "log": str(log),
+            "timeout_seconds": entry["timeout_seconds"],
             "command": host_check_command(root, state["contract"], entry, log,
                                           contract.checks[entry["check_id"]]),
         })
@@ -557,7 +558,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     for check, argv in contract.checks.items():
         if checks[check] == "PASS":
             continue
-        entry, log = register_check(state, current, contract, phase, lock, check)
+        entry, log = register_check(state, current, contract, phase, lock, check, args.timeout)
         entry["result"] = {"status": "STARTED", "exit_code": None,
                            "reason": "Registered before execution"}
         checkpoint(operator="verify_local" if record_host_authorization else None)
@@ -568,13 +569,16 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
         try:
             with signals(cancellation.request):
                 result = collect(
-                    root, check, argv, log, receipt_path=receipt,
+                    root, check, argv, log, entry["timeout_seconds"],
+                    receipt_path=receipt,
                     contract_path=state["contract"], attempt_id=entry["attempt_id"],
                     cancellation=cancellation,
                 )
             entry["duration_seconds"] = result.elapsed_seconds
             entry["result"] = {
-                "status": result.evidence.status if result.evidence else "INCOMPLETE",
+                "status": result.evidence.status if result.evidence else (
+                    "TIMEOUT" if result.status == "TIMEOUT" else "INCOMPLETE"
+                ),
                 "exit_code": result.exit_code, "reason": result.reason,
             }
         except (CheckCancelled, KeyboardInterrupt):
@@ -598,11 +602,12 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     return report(finish=True, changed=changed)
 
 
-def register_check(state, current, contract, phase, lock, check):
+def register_check(state, current, contract, phase, lock, check, timeout_seconds):
     folder = lock.path.parent / ("check-" + uuid4().hex)
     with directory(folder, current.root_identity, create=True):
         pass
-    entry = task.register_attempt(state, current, contract, phase, check, folder / "receipt.json")
+    entry = task.register_attempt(state, current, contract, phase, check, folder / "receipt.json",
+                                  timeout_seconds=DEFAULT_TIMEOUT if timeout_seconds is None else timeout_seconds)
     log = folder / "check.log"
     state["history"].append(str(log))
     state["next_action"] = "resolve_verification"
@@ -615,6 +620,6 @@ def host_check_command(root, contract_path, entry, log, argv):
         sys.executable, str(controller_root / "aiauto_local.py"), "--project", str(root),
         "--contract", contract_path, "--check-id=" + entry["check_id"],
         "--attempt-id", entry["attempt_id"], "--receipt", entry["receipt"],
-        "--log", str(log), "--", *argv,
+        "--log", str(log), "--timeout", str(entry["timeout_seconds"]),
     ]
-    return join(command)
+    return join([*command, "--", *argv])
