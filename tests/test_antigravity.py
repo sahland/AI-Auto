@@ -1,0 +1,285 @@
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import aiauto
+from adapters.antigravity.deployment import install_work
+from adapters.antigravity.runtime import (
+    inspect_runtime,
+    parse_version,
+    resolve_binary,
+)
+from core.routing.router import TaskAssessment
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_cli(*args, env=None):
+    return subprocess.run(
+        [sys.executable, "-m", "aiauto", *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+class AntigravityRuntimeTests(unittest.TestCase):
+    def test_parse_version_formats(self):
+        self.assertEqual(parse_version("1.5.18\n"), "1.5.18")
+        self.assertEqual(parse_version("agy 1.5.18\n"), "1.5.18")
+        self.assertEqual(parse_version("antigravity 2.0.0-beta.1\n"), "2.0.0-beta.1")
+        for bad in ("", "codex-cli 0.171.0", "1.5.18 extra", "not-a-version"):
+            with self.assertRaises(ValueError):
+                parse_version(bad)
+
+    def test_inspect_reports_detected_unqualified(self):
+        with (
+            patch("adapters.antigravity.runtime.resolve_binary", return_value=Path("/synthetic/agy")),
+            patch("adapters.antigravity.runtime.inspect_app_version", return_value=None),
+            patch("adapters.antigravity.runtime.subprocess.run") as run,
+        ):
+            run.return_value.stdout = "1.5.18\n"
+            result = inspect_runtime()
+        self.assertEqual(result["runtime"], "antigravity")
+        self.assertEqual(result["version"], "1.5.18")
+        self.assertIsNone(result["tested_version"])
+        self.assertEqual(result["compatibility"], "DETECTED_UNQUALIFIED")
+        self.assertEqual(result["qualification"], "not_qualified")
+        self.assertFalse(result["inference_performed"])
+
+        with (
+            patch("adapters.antigravity.runtime.resolve_binary", return_value=Path("/synthetic/agy")),
+            patch("adapters.antigravity.runtime.inspect_app_version", return_value="2.39.0"),
+            patch("adapters.antigravity.runtime.subprocess.run") as run,
+        ):
+            run.return_value.stdout = "2.0.0\n"
+            result = inspect_runtime()
+        self.assertEqual(result["compatibility"], "DETECTED_UNQUALIFIED")
+        self.assertEqual(result["desktop_app_version"], "2.39.0")
+
+    def test_resolve_binary_missing_override_raises(self):
+        with patch.dict(os.environ, {"AI_AUTO_ANTIGRAVITY_BIN": "/nonexistent/agy"}):
+            with self.assertRaises(ValueError):
+                resolve_binary()
+
+    def test_route_antigravity_profile(self):
+        plan = aiauto.build_plan(
+            TaskAssessment("verified", "ordinary", "bounded"),
+            runtime="antigravity",
+        )
+        self.assertEqual(plan["route"]["mode"], "STANDARD")
+        self.assertFalse(plan["execution_allowed"])
+        self.assertEqual(plan["candidate_profile"]["model"], "operator-selected")
+        self.assertEqual(plan["candidate_profile"]["reasoning_effort"], "low")
+
+        det = aiauto.build_plan(
+            TaskAssessment("verified", "ordinary", "mechanical", True),
+            runtime="antigravity",
+        )
+        self.assertFalse(det["candidate_profile"]["uses_model"])
+
+    def test_cli_doctor_antigravity_blocked_when_missing(self):
+        env = os.environ | {"AI_AUTO_ANTIGRAVITY_BIN": "/nonexistent/agy"}
+        proc = run_cli("doctor", "--runtime", "antigravity", env=env)
+        self.assertEqual(proc.returncode, 2)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["compatibility"], "BLOCKED")
+
+
+class AntigravitySkillInstallationTests(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name).resolve()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.skill = self.root / ".agents/skills/aiauto-work"
+
+    def test_fresh_install_idempotent_and_no_codex_trigger(self):
+        self.assertEqual(install_work(self.root)["status"], "INSTALLED")
+        skill_text = (self.skill / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Antigravity", skill_text)
+        self.assertNotIn("$aiauto-work", skill_text)
+        self.assertEqual((self.skill / "controller-root").read_text(encoding="utf-8").strip(), str(ROOT))
+
+        before = (self.skill / "SKILL.md").stat().st_ino
+        self.assertEqual(install_work(self.root)["status"], "ALREADY_INSTALLED")
+        self.assertEqual((self.skill / "SKILL.md").stat().st_ino, before)
+
+    def test_customized_install_requires_replace_and_preserves_extra_files(self):
+        install_work(self.root)
+        unrelated = self.skill / "notes.txt"
+        unrelated.write_text("keep", encoding="utf-8")
+        (self.skill / "SKILL.md").write_text("custom", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "--replace"):
+            install_work(self.root)
+        self.assertEqual(install_work(self.root, replace=True)["status"], "REPLACED")
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep")
+
+    def test_symlink_rejected_and_git_root_required(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.root / ".agents").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            install_work(self.root, replace=True)
+        self.assertEqual(list(outside.iterdir()), [])
+        (self.root / ".agents").unlink()
+
+        child = self.root / "child"
+        child.mkdir()
+        with self.assertRaises(ValueError):
+            install_work(child)
+
+
+class AntigravityLifecycleSmokeTests(unittest.TestCase):
+    def test_antigravity_interactive_lifecycle_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_home = base / "home"
+            fake_home.mkdir()
+            env = os.environ | {"HOME": str(fake_home)}
+            project = base / "repo"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.email", "dev@example.test"], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.name", "Dev"], check=True)
+
+            (project / "GEMINI.md").write_text("Keep helpers deterministic.\n", encoding="utf-8")
+            (project / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (project / "check.py").write_text(
+                "import app\nassert app.VALUE == 2, f'got {app.VALUE}'\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(project), "add", "GEMINI.md", "app.py", "check.py"], check=True)
+            subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "init"], check=True)
+
+            # 1. Install Antigravity work skill
+            installed = run_cli("install-work", "--runtime", "antigravity", "--project", str(project), env=env)
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertEqual(json.loads(installed.stdout)["status"], "INSTALLED")
+
+            # 2. Preview route with Antigravity runtime
+            routed = run_cli(
+                "route", "--runtime", "antigravity",
+                "--authorization", "verified", "--risk", "ordinary", "--complexity", "bounded",
+                env=env,
+            )
+            self.assertEqual(routed.returncode, 0, routed.stderr)
+            self.assertEqual(json.loads(routed.stdout)["candidate_profile"]["model"], "operator-selected")
+
+            # 3. Create & approve verified project memory
+            mem_store = base / "memory"
+            task_store = base / "tasks"
+            cand = run_cli(
+                "memory", "--project", str(project), "--store", str(mem_store),
+                "candidate", "value-rule",
+                "--category", "invariant",
+                "--statement", "app.VALUE must equal 2 for check.py to pass.",
+                "--scope", ".", "--tag", "value", "--source", "check.py",
+                env=env,
+            )
+            self.assertEqual(cand.returncode, 0, cand.stderr)
+            cand_sha = json.loads(cand.stdout)["candidate_sha256"]
+
+            approved = run_cli(
+                "memory", "--project", str(project), "--store", str(mem_store),
+                "approve", "value-rule", "--approved-by", "operator", "--expect", cand_sha,
+                env=env,
+            )
+            self.assertEqual(approved.returncode, 0, approved.stderr)
+
+            # 4. Write developer-approved contract outside project
+            contract_path = base / "contract.json"
+            contract_path.write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "project": str(project),
+                    "task_id": "ag-smoke-1",
+                    "scope": "Update app.VALUE to 2 and verify check.py",
+                    "authorization": "verified",
+                    "risk": "ordinary",
+                    "complexity": "bounded",
+                    "checks": {"unit": [sys.executable, "-B", "check.py"]},
+                    "phases": ["INSPECT", "IMPLEMENT", "VERIFY"],
+                    "independent_review": False,
+                }),
+                encoding="utf-8",
+            )
+
+            task_base = ["task", "--project", str(project), "--store", str(task_store), "--id", "ag-smoke-1"]
+
+            # 5. Start task and confirm checkout upgrade for custom store
+            started = run_cli(*task_base, "start", "--contract", str(contract_path), "--implementer-id", "antigravity", env=env)
+            self.assertEqual(started.returncode, 0, started.stderr)
+
+            upgraded = run_cli(
+                "task", "--project", str(project), "upgrade",
+                "--confirm-inventory", "--include-store", str(task_store),
+                env=env,
+            )
+            self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+
+            # 6. Retrieve verified memory + Antigravity GEMINI.md instruction
+            ctx = run_cli(
+                *task_base, "context", "--record",
+                "--memory-store", str(mem_store),
+                "--scope", ".", "--term", "VALUE", "--budget", "4096",
+                "--instruction", "GEMINI.md",
+                env=env,
+            )
+            self.assertEqual(ctx.returncode, 0, ctx.stderr)
+            ctx_payload = json.loads(ctx.stdout)
+            self.assertEqual(len(ctx_payload["records"]), 1)
+            self.assertIn("GEMINI.md", ctx_payload["instruction_order"])
+
+            # 7. Interactive implementation lifecycle
+            inspected = run_cli(*task_base, "advance", "--complete", "INSPECT", env=env)
+            self.assertEqual(inspected.returncode, 2, inspected.stderr)
+
+            opened = run_cli(*task_base, "advance", "--interactive", "start", env=env)
+            self.assertEqual(opened.returncode, 2, opened.stderr)
+            self.assertEqual(json.loads(opened.stdout)["next_action"], "inspect_implementation")
+
+            (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+            implemented = run_cli(*task_base, "advance", "--complete", "IMPLEMENT", env=env)
+            self.assertEqual(implemented.returncode, 2, implemented.stderr)
+
+            # 8. Register host check, verify handoff recovery, execute verbatim, ingest & accept
+            registered = run_cli(*task_base, "advance", "--register-check", "unit", env=env)
+            self.assertEqual(registered.returncode, 2, registered.stderr)
+            reg_cmd = json.loads(registered.stdout)["verification"]["command"]
+
+            recovered = run_cli(*task_base, "status", "--show-handoff", "unit", env=env)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(json.loads(recovered.stdout)["verification"]["command"], reg_cmd)
+
+            check_run = subprocess.run(shlex.split(reg_cmd), cwd=ROOT, capture_output=True, text=True, env=env)
+            self.assertEqual(check_run.returncode, 0, check_run.stdout + check_run.stderr)
+
+            accepted = run_cli(*task_base, "advance", env=env)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            acc_payload = json.loads(accepted.stdout)
+            self.assertEqual(acc_payload["next_action"], "done")
+            self.assertEqual(acc_payload["outcome"], "ACCEPTED")
+
+            # 9. Compact economics: honest unknown interactive usage
+            econ = run_cli(*task_base, "economics", "--compact", env=env)
+            self.assertEqual(econ.returncode, 0, econ.stderr)
+            econ_payload = json.loads(econ.stdout)
+            self.assertEqual(econ_payload["outcome"], "ACCEPTED")
+            self.assertEqual(econ_payload["interactive_usage"], "unknown")
+            self.assertEqual(econ_payload["completeness"]["implementation_usage"], "unavailable")
+            self.assertEqual(econ_payload["memory_retrievals"], 1)
+            self.assertEqual(econ_payload["memory_records_returned"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -23,20 +23,25 @@ from core.quality.gate import evaluate
 from core.quality.receipt import validate_receipt
 from adapters.codex.runtime import inspect_runtime
 from adapters.codex.deployment import deploy, install_work, rollback
+from adapters.antigravity.runtime import inspect_runtime as inspect_antigravity_runtime
+from adapters.antigravity.deployment import install_work as install_antigravity_work
 
 
 ROOT = Path(__file__).resolve().parent
 
-REGISTRY = (
-    ROOT / "adapters/codex/routing/model_candidates.toml"
-)
+REGISTRIES = {
+    "codex": ROOT / "adapters/codex/routing/model_candidates.toml",
+    "antigravity": ROOT / "adapters/antigravity/routing/model_candidates.toml",
+}
+REGISTRY = REGISTRIES["codex"]
+RUNTIMES = ("codex", "antigravity")
 
 
 def emit(data):
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def build_plan(assessment):
+def build_plan(assessment, runtime="codex"):
     selected = route(assessment)
 
     result = {
@@ -50,8 +55,9 @@ def build_plan(assessment):
     if selected.status != "READY":
         return result
 
+    registry_path = REGISTRY if runtime == "codex" else REGISTRIES[runtime]
     registry = tomllib.loads(
-        REGISTRY.read_text(encoding="utf-8")
+        registry_path.read_text(encoding="utf-8")
     )
 
     if registry.get("status") != "unverified":
@@ -124,7 +130,7 @@ def controller_identity(expected_commit):
     }
 
 
-def doctor(expected_commit=None):
+def doctor(expected_commit=None, runtime="codex"):
     python_ok = sys.version_info >= (3, 11)
 
     result = {
@@ -135,8 +141,11 @@ def doctor(expected_commit=None):
         "controller": controller_identity(expected_commit),
     }
 
+    inspector = (
+        inspect_runtime if runtime == "codex" else inspect_antigravity_runtime
+    )
     try:
-        result.update(inspect_runtime())
+        result.update(inspector())
     except (
         OSError,
         ValueError,
@@ -146,9 +155,15 @@ def doctor(expected_commit=None):
 
     emit(result)
 
+    compatible = (
+        result.get("compatibility") == "TESTED_VERSION"
+        if runtime == "codex"
+        else result.get("compatibility") in {"TESTED_VERSION", "DETECTED_UNQUALIFIED"}
+    )
+
     return (
         0 if python_ok
-        and result["compatibility"] == "TESTED_VERSION"
+        and compatible
         and (expected_commit is None or result["controller"]["comparison"] == "MATCH")
         else 2
     )
@@ -308,6 +323,7 @@ def main():
 
     diagnostic = commands.add_parser("doctor")
     diagnostic.add_argument("--expect-commit", type=commit_id, action=SetOnce)
+    diagnostic.add_argument("--runtime", choices=RUNTIMES, default="codex")
     add_memory_command(commands)
     add_task_command(commands, SetOnce)
 
@@ -317,7 +333,9 @@ def main():
         action="store_true",
     )
 
-    add_assessment_arguments(commands.add_parser("route"))
+    routing = commands.add_parser("route")
+    add_assessment_arguments(routing)
+    routing.add_argument("--runtime", choices=RUNTIMES, default="codex")
 
     evidence = commands.add_parser(
         "evidence", help="Validate one local receipt", allow_abbrev=False,
@@ -356,6 +374,7 @@ def main():
 
     work_install = commands.add_parser("install-work", allow_abbrev=False)
     work_install.add_argument("--project", type=Path, required=True)
+    work_install.add_argument("--runtime", choices=RUNTIMES, default="codex")
     work_install.add_argument("--replace", action="store_true")
 
     args, extra = parser.parse_known_args()
@@ -365,8 +384,11 @@ def main():
         parser.error("unrecognized arguments: " + " ".join(extra))
 
     if args.command == "install-work":
+        installer = (
+            install_work if args.runtime == "codex" else install_antigravity_work
+        )
         try:
-            emit(install_work(args.project, replace=args.replace))
+            emit(installer(args.project, replace=args.replace))
         except (OSError, ValueError) as error:
             emit({"status": "BLOCKED", "reason": str(error)})
             return 2
@@ -398,7 +420,7 @@ def main():
         return memory_command(args)
 
     if args.command == "doctor":
-        return doctor(args.expect_commit)
+        return doctor(args.expect_commit, runtime=args.runtime)
 
     if args.command == "validate":
         return validate(args.native)
@@ -415,7 +437,7 @@ def main():
         return local_command(*command)
 
     if args.command == "route":
-        result = build_plan(task_assessment(args))
+        result = build_plan(task_assessment(args), runtime=args.runtime)
 
         emit(result)
 
