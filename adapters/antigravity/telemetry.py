@@ -23,6 +23,7 @@ COUNTER_MAP = (
 class AntigravityTelemetryReport:
     runtime: str
     status: str
+    counter_semantics: str
     total_records: int
     planner_records: int
     unique_steps: int
@@ -102,11 +103,12 @@ def _build_usage_summary(steps):
 
 def analyze(lines):
     seen_steps = {}
+    unfinished = set()
     total_records = 0
     planner_records = 0
     duplicate_steps = 0
     conflicting_steps = 0
-    incomplete_steps = 0
+    missing_counter_steps = 0
     malformed_records = 0
     invalid_records = 0
 
@@ -134,7 +136,8 @@ def analyze(lines):
 
         status = record.get("status")
         if status != "DONE":
-            incomplete_steps += 1
+            # A later DONE record for the same step supersedes this observation.
+            unfinished.add(step_index)
             continue
 
         model = record.get("model")
@@ -173,7 +176,9 @@ def analyze(lines):
 
         seen_steps[step_index] = entry
         if missing_counter:
-            incomplete_steps += 1
+            missing_counter_steps += 1
+
+    incomplete_steps = missing_counter_steps + len(unfinished - seen_steps.keys())
 
     ordered_steps = [seen_steps[idx] for idx in sorted(seen_steps)]
     models = sorted({step["model"] for step in ordered_steps})
@@ -201,6 +206,7 @@ def analyze(lines):
     return AntigravityTelemetryReport(
         runtime="antigravity",
         status=report_status,
+        counter_semantics="inferred",
         total_records=total_records,
         planner_records=planner_records,
         unique_steps=len(ordered_steps),
@@ -213,9 +219,13 @@ def analyze(lines):
         usage=usage,
         by_model=by_model,
         limitations=[
-            "Explicit local transcript snapshot only.",
-            "Raw input_tokens is uncached input; cache_read_tokens is cached input; total_input_tokens is their sum.",
-            "cache_write_input_tokens and reasoning_output_tokens are not reported by Antigravity transcripts and remain null.",
+            "Explicit local transcript snapshot only; steps not yet written are absent.",
+            "Counter semantics are empirically inferred, not documented: cache_read_tokens exceeds "
+            "input_tokens in most observed steps, so input_tokens is treated as uncached input.",
+            "Completeness of the transcript relative to all model calls (subagents, background "
+            "models, compaction) is unknown.",
+            "Whether output_tokens includes thinking tokens is unknown.",
+            "cache_write_input_tokens and reasoning_output_tokens are not reported and remain null.",
             "No billing, pricing, quota, or token-savings estimates.",
             "No raw transcript content, credentials, or session identifiers printed.",
             "No model inference performed.",

@@ -47,6 +47,7 @@ class AntigravityTelemetryTests(unittest.TestCase):
         ])
         report = analyze(lines)
         self.assertEqual(report.status, "MEASURED")
+        self.assertEqual(report.counter_semantics, "inferred")
         self.assertEqual(report.total_records, 5)
         self.assertEqual(report.planner_records, 3)
         self.assertEqual(report.unique_steps, 3)
@@ -87,6 +88,13 @@ class AntigravityTelemetryTests(unittest.TestCase):
         self.assertEqual(conf_report.unique_steps, 1)
         self.assertEqual(conf_report.conflicting_steps, 1)
         self.assertEqual(conf_report.usage["output_tokens"], 50)
+
+        # A RUNNING step superseded by DONE for the same step_index is not incomplete.
+        running = {**step1, "status": "RUNNING"}
+        superseded = analyze(jsonl([running, step1]))
+        self.assertEqual(superseded.status, "MEASURED")
+        self.assertEqual(superseded.incomplete_steps, 0)
+        self.assertEqual(superseded.unique_steps, 1)
 
     def test_incomplete_missing_malformed_and_invalid_records(self):
         lines = [
