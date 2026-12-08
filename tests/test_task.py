@@ -614,7 +614,7 @@ class TaskExecutionTests(unittest.TestCase):
         old, latest = self.task("economics")["verification_attempts"]
         self.assertEqual((old["status"], old["exit_code"]), ("FAIL", 7))
         self.assertIsNone(old["current_evidence"])
-        self.assertEqual(latest["current_evidence"], "malformed_receipt")
+        self.assertEqual(latest["current_evidence"], "missing_receipt")
 
     def test_remediation_revalidates_recovery_lineage(self):
         self.prepare()
@@ -1221,7 +1221,7 @@ class TaskExecutionTests(unittest.TestCase):
         Path(handoff["receipt"]).unlink()
         observed = self.task("economics")["verification_attempts"][0]
         self.assertEqual(observed["status"], "PASS")
-        self.assertEqual(observed["current_evidence"], "malformed_receipt")
+        self.assertEqual(observed["current_evidence"], "missing_receipt")
 
     def test_daily_preserves_a_failed_verification_for_linked_recovery(self):
         self.prepare(failing_check=True)

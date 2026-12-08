@@ -45,38 +45,32 @@ All controller commands run from the controller checkout recorded in `controller
    ```sh
    python3 -m aiauto task --project "$project" upgrade --confirm-inventory
    ```
-   Pass `--include-store` for every custom task store used with that checkout.
-3. **Context & verified memory retrieval**:
+   Pass `--include-store` for every custom task store used with that checkout. A custom store gets its task namespace from `task start --store`, so start the task first.
+3. **Inspect, retrieve memory, and reserve the implementation attempt in one call**:
    ```sh
-   python3 -m aiauto task --project "$project" --id "$task_id" context --record --scope . --term <word> --budget 4096
+   python3 -m aiauto task --project "$project" --id "$task_id" advance --complete INSPECT \
+     --interactive start --scope . --term <word> --budget 4096 [--instruction GEMINI.md]
    ```
-   `AGENTS.md` and `AGENTS.override.md` are discovered automatically. Pass `--instruction` for applicable `GEMINI.md` or `.agents/rules/*.md` files when present.
-4. **Interactive implementation lifecycle**:
-   ```sh
-   python3 -m aiauto task --project "$project" --id "$task_id" advance --complete INSPECT
-   python3 -m aiauto task --project "$project" --id "$task_id" advance --interactive start
-   # Implement within approved scope in the active Antigravity conversation, then inspect changes.
-   python3 -m aiauto task --project "$project" --id "$task_id" advance --complete IMPLEMENT
-   ```
-5. **Deterministic verification & Quality Gate**:
+   Retrieval is read-only and runs before any state change; a retrieval failure records nothing. The output adds `context` (approved memory plus `AGENTS.md`/`AGENTS.override.md`, and any `--instruction` files). Without `--term`/`--instruction`, no retrieval happens. For routes that need `PLAN`, record `--complete INSPECT` first, then combine `--complete PLAN --interactive start`.
+4. **Implement** within approved scope in the active conversation, then inspect the changes.
+5. **Close the attempt and verify in one call**:
    - In-environment checks:
      ```sh
-     python3 -m aiauto task --project "$project" --id "$task_id" advance --verify-local
+     python3 -m aiauto task --project "$project" --id "$task_id" advance --complete IMPLEMENT --verify-local
      ```
    - Host-only checks (or when the Antigravity terminal sandbox blocks external state/tools):
      ```sh
-     python3 -m aiauto task --project "$project" --id "$task_id" advance --register-check <check_id>
+     python3 -m aiauto task --project "$project" --id "$task_id" advance --complete IMPLEMENT --register-check <check_id>
      ```
      Run the emitted `verification.command` verbatim (via one-time host approval if permitted, or in a trusted host terminal), then ingest the receipt with:
      ```sh
      python3 -m aiauto task --project "$project" --id "$task_id" advance
      ```
+   - `--timeout SECONDS` is accepted only on a standalone `--verify-local` or `--register-check` call.
    - Denied approval stops that action immediately; never retry automatically or expand permissions.
-6. **Compact economics**:
-   ```sh
-   python3 -m aiauto task --project "$project" --id "$task_id" economics --compact
-   ```
-   Interactive Antigravity token usage remains unknown (`usage_status: "unavailable"`).
+6. **Completion**: when `next_action` is `done`, the advance output already includes the compact `economics` report. Interactive Antigravity token usage remains unknown (`interactive_usage: "unknown"`). `task economics` remains available for the full attempt history.
+
+The separate commands (`task context --record`, `advance --complete INSPECT`, `advance --interactive start`, `advance --complete IMPLEMENT`, `advance --verify-local`, `task economics --compact`) remain supported.
 
 ## 4. Interruption recovery
 
@@ -93,8 +87,11 @@ python3 -m aiauto measure --runtime antigravity \
   --file ~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
 ```
 
-Verified counter semantics:
-- Each `PLANNER_RESPONSE` (`source: "MODEL"`, `status: "DONE"`) record is a per-step non-cumulative call keyed by `step_index`.
-- Raw `input_tokens` is **uncached input** (`uncached_input_tokens`), raw `cache_read_tokens` is **cached input** (`cached_input_tokens`), and `total_input_tokens` is their sum.
-- `output_tokens` is reported per step; `cache_write_input_tokens` and `reasoning_output_tokens` are unreported and remain `null`.
+Counter semantics (empirically inferred from local transcripts; Antigravity does not document this schema, and the report carries `counter_semantics: "inferred"`):
+- Each `PLANNER_RESPONSE` (`source: "MODEL"`) record is a per-step, non-cumulative model call keyed by `step_index`. Only `DONE` steps are counted; a step seen only as non-`DONE` marks the report `INCOMPLETE`.
+- Raw `cache_read_tokens` exceeds raw `input_tokens` in nearly every observed step, so `input_tokens` cannot include cached input. It is reported as `uncached_input_tokens`; `cache_read_tokens` as `cached_input_tokens`; `total_input_tokens` is their sum.
+- `output_tokens` is reported per step; whether it includes thinking tokens is unknown. `cache_write_input_tokens` and `reasoning_output_tokens` are unreported and remain `null`.
+- Whether a transcript covers every model call (subagents, background models) is unknown.
 - No billing, pricing, quota, or savings estimates are computed.
+
+From a sandboxed agent terminal, `~/.gemini/antigravity` may be unreadable (`BLOCKED`); run the command from a host terminal.

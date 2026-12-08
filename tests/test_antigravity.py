@@ -270,7 +270,9 @@ class AntigravityLifecycleSmokeTests(unittest.TestCase):
             self.assertEqual(acc_payload["next_action"], "done")
             self.assertEqual(acc_payload["outcome"], "ACCEPTED")
 
-            # 9. Compact economics: honest unknown interactive usage
+            # 9. Compact economics: honest unknown interactive usage (also folded into final advance)
+            self.assertEqual(acc_payload["economics"]["outcome"], "ACCEPTED")
+            self.assertEqual(acc_payload["economics"]["interactive_usage"], "unknown")
             econ = run_cli(*task_base, "economics", "--compact", env=env)
             self.assertEqual(econ.returncode, 0, econ.stderr)
             econ_payload = json.loads(econ.stdout)
@@ -279,6 +281,128 @@ class AntigravityLifecycleSmokeTests(unittest.TestCase):
             self.assertEqual(econ_payload["completeness"]["implementation_usage"], "unavailable")
             self.assertEqual(econ_payload["memory_retrievals"], 1)
             self.assertEqual(econ_payload["memory_records_returned"], 1)
+
+    def test_streamlined_workflow_and_friction_fixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_home = base / "home"
+            fake_home.mkdir()
+            env = os.environ | {"HOME": str(fake_home)}
+            project = base / "repo"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.email", "dev@example.test"], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.name", "Dev"], check=True)
+
+            (project / "GEMINI.md").write_text("Keep helpers deterministic.\n", encoding="utf-8")
+            (project / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (project / "check.py").write_text("import app\nassert app.VALUE == 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(project), "add", "GEMINI.md", "app.py", "check.py"], check=True)
+            subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "init"], check=True)
+
+            mem_store = base / "memory"
+            task_store = base / "tasks"
+            cand = run_cli(
+                "memory", "--project", str(project), "--store", str(mem_store),
+                "candidate", "value-rule", "--category", "invariant",
+                "--statement", "app.VALUE must equal 2.",
+                "--scope", ".", "--tag", "value", "--source", "check.py",
+                env=env,
+            )
+            self.assertEqual(cand.returncode, 0, cand.stderr)
+            cand_sha = json.loads(cand.stdout)["candidate_sha256"]
+            self.assertEqual(run_cli(
+                "memory", "--project", str(project), "--store", str(mem_store),
+                "approve", "value-rule", "--approved-by", "operator", "--expect", cand_sha,
+                env=env,
+            ).returncode, 0)
+
+            # Friction fix 1: upgrade before task start on custom store gives actionable guidance.
+            pre_upgrade = run_cli(
+                "task", "--project", str(project), "upgrade",
+                "--confirm-inventory", "--include-store", str(task_store),
+                env=env,
+            )
+            self.assertEqual(pre_upgrade.returncode, 2)
+            self.assertIn("task start", json.loads(pre_upgrade.stdout)["reason"])
+
+            contract_path = base / "contract.json"
+            contract_path.write_text(json.dumps({
+                "schema_version": 1,
+                "project": str(project),
+                "task_id": "ag-stream-1",
+                "scope": "Update app.VALUE to 2",
+                "authorization": "verified",
+                "risk": "ordinary",
+                "complexity": "bounded",
+                "checks": {"unit": [sys.executable, "-B", "check.py"]},
+                "phases": ["INSPECT", "IMPLEMENT", "VERIFY"],
+                "independent_review": False,
+            }), encoding="utf-8")
+            task_base = ["task", "--project", str(project), "--store", str(task_store), "--id", "ag-stream-1"]
+            self.assertEqual(run_cli(
+                *task_base, "start", "--contract", str(contract_path), "--implementer-id", "antigravity", env=env,
+            ).returncode, 0)
+            self.assertEqual(run_cli(
+                "task", "--project", str(project), "upgrade",
+                "--confirm-inventory", "--include-store", str(task_store), env=env,
+            ).returncode, 0)
+
+            # Friction fix 2: invalid file scope returns clear directory message and leaves state untouched.
+            bad_scope = run_cli(
+                *task_base, "advance", "--complete", "INSPECT", "--interactive", "start",
+                "--memory-store", str(mem_store), "--scope", "app.py", "--term", "VALUE", "--budget", "4096",
+                env=env,
+            )
+            self.assertEqual(bad_scope.returncode, 2)
+            self.assertIn("existing project directory", json.loads(bad_scope.stdout)["reason"])
+            status_after_bad = json.loads(run_cli(*task_base, "status", env=env).stdout)
+            self.assertEqual(status_after_bad["completed"], [])
+            self.assertEqual(status_after_bad.get("interactive_attempts", []), [])
+
+            # Invalid combination rejected before any state mutation.
+            bad_combo = run_cli(
+                *task_base, "advance", "--complete", "INSPECT", "--register-check", "unit", env=env,
+            )
+            self.assertEqual(bad_combo.returncode, 2)
+
+            # Combined call 1: INSPECT + memory retrieval + interactive start.
+            step1 = run_cli(
+                *task_base, "advance", "--complete", "INSPECT", "--interactive", "start",
+                "--memory-store", str(mem_store), "--scope", ".", "--term", "VALUE",
+                "--instruction", "GEMINI.md", "--budget", "4096",
+                env=env,
+            )
+            self.assertEqual(step1.returncode, 2, step1.stderr)
+            s1 = json.loads(step1.stdout)
+            self.assertEqual(s1["next_action"], "inspect_implementation")
+            self.assertIn("interactive_attempt", s1)
+            self.assertEqual(len(s1["context"]["records"]), 1)
+            self.assertIn("GEMINI.md", s1["context"]["instruction_order"])
+
+            (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+            # Combined call 2: IMPLEMENT + register-check (host handoff).
+            step2 = run_cli(
+                *task_base, "advance", "--complete", "IMPLEMENT", "--register-check", "unit", env=env,
+            )
+            self.assertEqual(step2.returncode, 2, step2.stderr)
+            s2 = json.loads(step2.stdout)
+            self.assertEqual(s2["next_action"], "run_registered_check")
+            # Friction fix 3: unused registered check reports missing_receipt, not malformed_receipt.
+            self.assertEqual(s2["checks"]["unit"], "missing_receipt")
+            reg_cmd = s2["verification"]["command"]
+
+            # Execute verbatim host command, then ingest & finish with folded compact economics.
+            self.assertEqual(subprocess.run(shlex.split(reg_cmd), cwd=ROOT, capture_output=True, text=True, env=env).returncode, 0)
+            done = run_cli(*task_base, "advance", env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            d = json.loads(done.stdout)
+            self.assertEqual(d["next_action"], "done")
+            self.assertEqual(d["outcome"], "ACCEPTED")
+            self.assertEqual(d["economics"]["outcome"], "ACCEPTED")
+            self.assertEqual(d["economics"]["interactive_usage"], "unknown")
+            self.assertEqual(d["economics"]["memory_retrievals"], 1)
 
 
 if __name__ == "__main__":

@@ -244,6 +244,9 @@ def validate_receipt(path, current: WorkspaceSnapshot, contract=None, *, attempt
         item = read_receipt(path, current.root_identity)
     except UnsupportedReceipt as error:
         return None, str(error)
+    except FileNotFoundError:
+        # Not yet published (or removed). Distinct from unreadable or invalid content.
+        return None, "missing_receipt"
     except (ValueError, OSError, TypeError, RuntimeError):
         return None, "malformed_receipt"
 

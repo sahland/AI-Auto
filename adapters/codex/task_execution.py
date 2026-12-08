@@ -18,6 +18,7 @@ from adapters.codex import execution, telemetry
 from core.context import memory
 from core.execution import task
 from core.execution.protocol import progress
+from core.measurement import economics
 from core.measurement.economics import public_usage
 from core.quality.artifacts import Artifact, artifact, artifact_path, directory, identity
 from core.quality.collector import Cancellation, CheckCancelled, collect
@@ -236,7 +237,11 @@ def upgrade_checkout(args, current, project):
                     path, project, create=path == default, nonblocking=True,
                 ))
             except memory.MissingStore:
-                raise ValueError(f"Inventory store {paths.index(path) + 1} has no task namespace for this checkout") from None
+                raise ValueError(
+                    f"Inventory store {paths.index(path) + 1} has no task namespace for this checkout. "
+                    "Run task start with --store for that store first, then retry the upgrade "
+                    "with the complete inventory"
+                ) from None
         shared, pending = stack.enter_context(checkout_execution(current))
         if upgrade_record(shared) != announced:
             raise ValueError("Checkout upgrade inventory changed. Retry with the complete inventory")
@@ -329,6 +334,12 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                 result["interactive_attempt"] = active["id"]
             if handoff:
                 result["verification"] = handoff
+            if state["next_action"] == "done":
+                # Fold the final compact report into the closing call; usage stays as recorded.
+                result["economics"] = economics.compact(economics.report(
+                    state, decision, checks, current, contract,
+                    state.get("recovery_of", state["task_id"]),
+                ))
             return result, code
         return task.summary(state, decision, checks), code
 
@@ -437,6 +448,27 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             raise ValueError("Resolve the current task blocker before recording progress")
         return report()
 
+    # Validate a combined declaration fully before recording any of it.
+    target = phase
+    if args.complete and (args.interactive or args.register_check):
+        if phase.next_phase != args.complete:
+            raise ValueError("Only the next protocol phase can be recorded")
+        target = progress(contract.selected_route, (*state["completed"], args.complete))
+        if args.register_check and (
+            args.register_check not in contract.checks
+            or target.next_phase not in ("VERIFY", "REVIEW")
+        ):
+            raise ValueError("Check registration requires an approved check at the verification phase")
+    context = None
+    if args.interactive == "start":
+        if active is not None or target.next_phase not in ("IMPLEMENT", "EXECUTE"):
+            raise ValueError("Interactive checkpoint must match the current implementation attempt")
+        if args.term or args.instruction:
+            if args.budget <= 0:
+                raise ValueError("Context budget must be positive")
+            # Read-only retrieval precedes every state change in this invocation.
+            context, _ = task.task_context(args, project)
+
     if args.complete or args.review:
         task.update(SimpleNamespace(complete=args.complete, review=args.review, attempt=None),
                     state, current, contract, phase, owns_interactive=owns_interactive)
@@ -466,10 +498,16 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             active = None
         action = "inspect_implementation" if args.interactive == "start" else suggested
         state["next_action"] = action
+        if context is not None:
+            task.record_retrieval(state, context)
+            task.operator_checkpoint(state, "context")
         checkpoint(operator=f"interactive:{args.interactive}")
         if args.interactive == "failed":
             set_pending(shared, None)
-        return report(action)
+        result, code = report(action)
+        if context is not None:
+            result["context"] = context
+        return result, code
 
     if args.register_check:
         if phase.next_phase not in ("VERIFY", "REVIEW") and "VERIFY" not in phase.completed:

@@ -494,6 +494,17 @@ def task_command(args):
             or args.complete or args.review or args.interactive
         ):
             raise ValueError("--timeout requires --register-check or --verify-local without another action")
+        exclusive = any(getattr(args, key, None) for key in ("allow_inference", "reconcile", "usage", "review"))
+        interactive = getattr(args, "interactive", None)
+        if interactive is not None and (
+            exclusive or getattr(args, "register_check", None)
+            or args.complete not in ((None, "INSPECT", "PLAN") if interactive == "start" else (None,))
+        ):
+            raise ValueError("--interactive combines only as --complete INSPECT|PLAN --interactive start")
+        if getattr(args, "register_check", None) is not None and (
+            exclusive or args.complete not in (None, "IMPLEMENT", "EXECUTE")
+        ):
+            raise ValueError("--register-check combines only with --complete IMPLEMENT|EXECUTE")
         current = workspace_snapshot(args.project)
         project = {"project": str(current.root), "root_identity": list(current.root_identity)}
         if args.task_action == "upgrade":
@@ -578,8 +589,9 @@ def add_task_command(commands, singleton):
         if name == "advance":
             operations.add_argument("--complete", action=singleton)
             operations.add_argument("--review", type=Path, action=singleton)
-            operations.add_argument("--interactive", choices=("start", "failed"), action=singleton)
-            operations.add_argument("--register-check", action=singleton, metavar="CHECK")
+            # Combinable with a preceding operator phase; validated in task_command.
+            execute.add_argument("--interactive", choices=("start", "failed"), action=singleton)
+            execute.add_argument("--register-check", action=singleton, metavar="CHECK")
             execute.add_argument("--timeout", type=parse_timeout, action=singleton, metavar="SECONDS")
             execute.add_argument("--verify-local", action="store_true",
                                  help="Run approved checks using this host's permissions")

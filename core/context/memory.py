@@ -180,7 +180,13 @@ def validated_scope(project, value):
     if identity(root.stat()) != tuple(project["root_identity"]):
         raise ValueError("Project root changed")
     for parent in (*reversed(scope.parents), scope):
-        with directory(root / parent, None) as fd:
+        with ExitStack() as stack:
+            try:
+                fd = stack.enter_context(directory(root / parent, None))
+            except (NotADirectoryError, FileNotFoundError):
+                raise ValueError(
+                    "Scope must be an existing project directory; use its parent directory or '.'"
+                ) from None
             # Check each component's spelling from its own parent directory.
             if parent != scope:
                 next_part = scope.parts[len(parent.parts)]
