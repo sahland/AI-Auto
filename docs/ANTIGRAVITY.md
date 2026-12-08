@@ -83,3 +83,18 @@ All controller commands run from the controller checkout recorded in `controller
 - **Ambiguous/interrupted host check**: Inspect `task status`. Once confirmed no process is in flight, recover an unused managed host command with `task status --show-handoff CHECK`.
 - **Interrupted interactive attempt**: Confirm the previous session stopped, then reconcile explicitly with `task advance --reconcile ATTEMPT_ID`.
 - **Failed interactive attempt**: Close with `task advance --interactive failed` before deciding whether to authorize a new attempt.
+
+## 5. Read-only local telemetry
+
+Inspect an explicitly selected local Antigravity conversation transcript without inference or credential access:
+
+```sh
+python3 -m aiauto measure --runtime antigravity \
+  --file ~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
+```
+
+Verified counter semantics:
+- Each `PLANNER_RESPONSE` (`source: "MODEL"`, `status: "DONE"`) record is a per-step non-cumulative call keyed by `step_index`.
+- Raw `input_tokens` is **uncached input** (`uncached_input_tokens`), raw `cache_read_tokens` is **cached input** (`cached_input_tokens`), and `total_input_tokens` is their sum.
+- `output_tokens` is reported per step; `cache_write_input_tokens` and `reasoning_output_tokens` are unreported and remain `null`.
+- No billing, pricing, quota, or savings estimates are computed.
