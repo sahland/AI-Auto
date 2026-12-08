@@ -114,3 +114,9 @@ python3 -m aiauto task --project "$project" --id "$task_id" advance \
 ```
 
 Whole-conversation usage is reported separately from scoped task usage, `counter_semantics` remains `inferred`, `interactive_usage` remains `unknown`, and `completeness.implementation_usage` remains `incomplete`.
+
+Checkout-local attribution guarantees:
+- Claims are stored per checkout (`root_identity`) under `~/.local/state/aiauto/native-execution/` and prevent overlapping step ranges across tasks and task stores within that checkout.
+- Attribution claims are **checkout-local**: double-counting protection does not span separate checkouts or repositories sharing a single Antigravity conversation.
+- Transcript identity is anchored on the earliest valid indexed record (preferring `step_index: 0`), remaining stable across file copies and appended snapshots.
+- Re-importing the exact same `(task, attempt, start:end)` with identical scoped counters is idempotent (even as the conversation appends later steps); conflicting counters or re-attributing an attempt to a different transcript/range is rejected.

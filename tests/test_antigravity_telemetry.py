@@ -335,6 +335,73 @@ class AntigravityTaskAttributionTests(unittest.TestCase):
             self.assertEqual(imp2["uncached_input_tokens"], 2800)
             self.assertEqual(imp2["tokens"]["output_tokens"], 400)
 
+            # Growing transcript past end_step stays idempotent without rewriting revision.
+            rev_before = json.loads(run_env(*tb1, "status").stdout)["revision"]
+            transcript.write_text(
+                transcript.read_text(encoding="utf-8") + json.dumps({
+                    "step_index": 25, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "model": "gemini-4-neon-medium", "input_tokens": 300, "cache_read_tokens": 12000, "output_tokens": 50,
+                }) + "\n",
+                encoding="utf-8",
+            )
+            grown = run_env(*tb1, "advance", "--usage", att1, str(transcript), "--steps", "1:5")
+            self.assertEqual(grown.returncode, 0, grown.stderr)
+            self.assertEqual(json.loads(run_env(*tb1, "status").stdout)["revision"], rev_before)
+
+            # Conflicting counters in an already-attributed step range are rejected.
+            tampered = base / "tampered.jsonl"
+            tampered.write_text(
+                transcript.read_text(encoding="utf-8").replace('"output_tokens": 200', '"output_tokens": 999'),
+                encoding="utf-8",
+            )
+            conflict = run_env(*tb1, "advance", "--usage", att1, str(tampered), "--steps", "1:5")
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("conflict", json.loads(conflict.stdout)["reason"].lower())
+
+            # Same attempt cannot be re-attributed to a different transcript.
+            other_tx = base / "other.jsonl"
+            other_tx.write_text("".join(jsonl([
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "different conversation"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "model": "gemini-4-neon-medium", "input_tokens": 100, "cache_read_tokens": 200, "output_tokens": 30},
+            ])), encoding="utf-8")
+            rebind = run_env(*tb1, "advance", "--usage", att1, str(other_tx), "--steps", "1:1")
+            self.assertEqual(rebind.returncode, 2)
+            self.assertIn("different transcript", json.loads(rebind.stdout)["reason"])
+
+            # Copy stability without step_index 0: copied transcript still blocks overlap.
+            tb3, att3 = self._setup_repo_and_task(base, env, project, task_store, "ag-t3", upgrade=False)
+            tb4, att4 = self._setup_repo_and_task(base, env, project, task_store, "ag-t4", upgrade=False)
+            no_zero_a = base / "nozero-a.jsonl"
+            no_zero_b = base / "nozero-b.jsonl"
+            content = "{bad\n" + "".join(jsonl([
+                {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "model": "gemini-4-neon-medium", "input_tokens": 50, "cache_read_tokens": 500, "output_tokens": 20},
+            ]))
+            no_zero_a.write_text(content, encoding="utf-8")
+            no_zero_b.write_text(content, encoding="utf-8")
+            self.assertEqual(run_env(*tb3, "advance", "--usage", att3, str(no_zero_a), "--steps", "3:3").returncode, 0)
+            copy_overlap = run_env(*tb4, "advance", "--usage", att4, str(no_zero_b), "--steps", "3:3")
+            self.assertEqual(copy_overlap.returncode, 2)
+            self.assertIn("overlaps", json.loads(copy_overlap.stdout)["reason"])
+
+            # Corrupt claim record is rejected cleanly with exit 2 (not uncaught AttributeError/TypeError).
+            import hashlib
+            from adapters.codex.task_execution import coordination_root
+            from core.context.memory import encode
+            from core.quality.artifacts import identity
+            econ3 = json.loads(run_env(*tb3, "economics").stdout)
+            claim_ref = econ3["implementation_attempts"][0]["binding_ref"]
+            ns = hashlib.sha256(encode({"root_identity": list(identity(project.stat()))})).hexdigest()
+            target_claim = coordination_root() / ns / f"ag-telemetry-{claim_ref}.json"
+            self.assertTrue(target_claim.is_file())
+            self.addCleanup(target_claim.unlink, missing_ok=True)
+            claim_data = json.loads(target_claim.read_text(encoding="utf-8"))
+            target_claim.write_text(json.dumps({"id": claim_data["id"], "claims": ["corrupt"]}), encoding="utf-8")
+            corrupt_res = run_env(*tb4, "advance", "--usage", att4, str(no_zero_b), "--steps", "3:3")
+            self.assertEqual(corrupt_res.returncode, 2)
+            self.assertIn("Invalid Antigravity telemetry claim", json.loads(corrupt_res.stdout)["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

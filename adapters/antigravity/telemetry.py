@@ -146,9 +146,8 @@ def analyze(lines, *, step_range=None):
 
         step_index = record.get("step_index")
         if not _nonneg_int(step_index):
-            if step_range is None:
-                planner_records += 1
-                invalid_records += 1
+            planner_records += 1
+            invalid_records += 1
             continue
 
         if step_range is not None and not (step_range[0] <= step_index <= step_range[1]):
@@ -277,21 +276,28 @@ def _read_transcript_bytes(path):
     return data, file_id
 
 
-def _conversation_identity(data, file_id):
+def _conversation_identity(data):
+    anchor_index = None
+    anchor_record = None
     for raw in io.BytesIO(data):
         if not raw.strip():
             continue
         try:
             record = _json_record(raw)
         except (ValueError, UnicodeError):
-            break
-        if record.get("step_index") == 0:
-            payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            return hashlib.sha256(b"antigravity:step0:" + payload).hexdigest()
-        break
-    return hashlib.sha256(
-        json.dumps(["antigravity", "file", file_id], separators=(",", ":")).encode("ascii")
-    ).hexdigest()
+            continue
+        idx = record.get("step_index")
+        if not _nonneg_int(idx):
+            continue
+        if anchor_index is None or idx < anchor_index:
+            anchor_index = idx
+            anchor_record = record
+            if idx == 0:
+                break
+    if anchor_record is None:
+        raise ValueError("Transcript lacks a stable indexed anchor record for attribution")
+    payload = json.dumps(anchor_record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(b"antigravity:anchor:" + payload).hexdigest()
 
 
 def analyze_file(path, *, step_range=None):
@@ -302,10 +308,10 @@ def analyze_file(path, *, step_range=None):
 def analyze_scoped_file(path, start_step, end_step):
     if not (_nonneg_int(start_step) and _nonneg_int(end_step) and start_step <= end_step):
         raise ValueError("Invalid step range")
-    data, file_id = _read_transcript_bytes(path)
+    data, _ = _read_transcript_bytes(path)
     conversation = analyze(io.BytesIO(data))
     scoped = analyze(io.BytesIO(data), step_range=(start_step, end_step))
-    conv_key = _conversation_identity(data, file_id)
+    conv_key = _conversation_identity(data)
     return {
         "conversation_key": conv_key,
         "step_range": [start_step, end_step],

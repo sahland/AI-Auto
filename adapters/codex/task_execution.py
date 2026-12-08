@@ -57,7 +57,19 @@ class AttributionConflict(ValueError):
     pass
 
 
-def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id):
+def _valid_ag_claim(entry):
+    if not isinstance(entry, dict) or entry.keys() != {"task", "store", "attempt", "start_step", "end_step"}:
+        return False
+    store = entry["store"]
+    start, end = entry["start_step"], entry["end_step"]
+    return (
+        task.nonempty(entry["task"]) and task.nonempty(entry["attempt"])
+        and isinstance(store, list) and len(store) == 2 and all(type(v) is int for v in store)
+        and type(start) is int and type(end) is int and 0 <= start <= end
+    )
+
+
+def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, existing_usage=None):
     from adapters.antigravity import telemetry as ag_telemetry
 
     start_step, end_step = ag_telemetry.parse_step_range(step_range)
@@ -68,6 +80,14 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id):
         raise ValueError("No Antigravity model steps found in the requested step range")
 
     conv_key = data["conversation_key"]
+    if existing_usage is not None and (
+        existing_usage["binding_ref"] != conv_key
+        or existing_usage["step_range"] != [start_step, end_step]
+    ):
+        raise AttributionConflict(
+            "Attempt already has attributed telemetry for a different transcript or step range"
+        )
+
     claim_id = "ag-telemetry-" + conv_key
     lock, _ = shared
     location = Artifact(lock.path.parent / (claim_id + ".json"), lock.parent_fd, lock.excluded)
@@ -81,18 +101,18 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id):
     else:
         with location.open() as stream:
             existing = read_json_object(stream)
-        claims = existing.get("claims", [])
-        if existing.get("id") != claim_id or not isinstance(claims, list):
+        claims = existing.get("claims")
+        if existing.get("id") != claim_id or not isinstance(claims, list) or not all(_valid_ag_claim(c) for c in claims):
             raise ValueError("Invalid Antigravity telemetry claim record")
 
     duplicate = False
     for prior in claims:
         same_owner = (
-            prior.get("task") == owner["task"]
-            and prior.get("store") == owner["store"]
-            and prior.get("attempt") == attempt_id
+            prior["task"] == owner["task"]
+            and prior["store"] == owner["store"]
+            and prior["attempt"] == attempt_id
         )
-        p_start, p_end = prior.get("start_step"), prior.get("end_step")
+        p_start, p_end = prior["start_step"], prior["end_step"]
         if same_owner and (p_start, p_end) == (start_step, end_step):
             duplicate = True
             continue
@@ -105,10 +125,24 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id):
                 "Transcript step range overlaps an already attributed task or attempt"
             )
 
+    status = "scoped_inferred" if scoped["status"] == "MEASURED" else "incomplete"
+    scoped_summary = {
+        key: scoped[key]
+        for key in (
+            "status", "unique_steps", "duplicate_steps", "conflicting_steps",
+            "incomplete_steps", "malformed_records", "invalid_records", "models", "usage",
+        )
+    }
+    if existing_usage is not None:
+        if existing_usage["status"] != status or existing_usage["scoped"] != scoped_summary:
+            raise AttributionConflict(
+                "Transcript counters in the attributed step range conflict with the recorded observation"
+            )
+        return existing_usage
+
     if not duplicate:
         memory.save_record(shared, {"id": claim_id, "claims": [*claims, claim_entry]})
 
-    status = "scoped_inferred" if scoped["status"] == "MEASURED" else "incomplete"
     return {
         "runtime": "antigravity",
         "status": status,
@@ -116,13 +150,7 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id):
         "counter_semantics": "inferred",
         "step_range": [start_step, end_step],
         "binding_ref": conv_key,
-        "scoped": {
-            key: scoped[key]
-            for key in (
-                "status", "unique_steps", "duplicate_steps", "conflicting_steps",
-                "incomplete_steps", "malformed_records", "invalid_records", "models", "usage",
-            )
-        },
+        "scoped": scoped_summary,
         "conversation": {
             key: conversation[key]
             for key in ("status", "unique_steps", "models", "usage")
@@ -511,6 +539,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                 )
             observed = interactive_antigravity_usage(
                 path, args.steps, shared, owner, interactive_match["id"],
+                existing_usage=interactive_match.get("usage"),
             )
             if interactive_match.get("usage") != observed:
                 interactive_match["usage"] = observed

@@ -72,7 +72,10 @@ def valid_interactive_usage(usage):
         and step_range[0] <= step_range[1]
         and valid_state(usage["binding_ref"])
         and isinstance(usage["scoped"], dict)
+        and isinstance(usage["scoped"].get("usage"), dict)
+        and type(usage["scoped"].get("unique_steps")) is int
         and isinstance(usage["conversation"], dict)
+        and isinstance(usage["conversation"].get("usage"), dict)
     )
 
 
