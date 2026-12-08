@@ -14,8 +14,9 @@ from core.quality.fingerprint import project_root
 
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
-HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-FENCE = re.compile(r"^(`{3,}|~{3,})")
+HEADING = re.compile(r"^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$")
+FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+QUALIFIED_LINE = re.compile(r"^(.+)@([1-9][0-9]*)$")
 
 
 def _read_text(project, file_path):
@@ -75,14 +76,18 @@ def _markdown_entries(lines):
     fence = None
     for idx, line in enumerate(lines, start=1):
         stripped = line.lstrip()
-        fence_match = FENCE.match(stripped)
+        fence_match = FENCE.match(stripped.rstrip("\r\n"))
         if fence_match:
-            marker = fence_match.group(1)
+            marker, rest = fence_match.group(1), fence_match.group(2)
             if fence is None:
-                fence = marker[0]
-            elif marker[0] == fence:
+                if marker[0] == "`" and "`" in rest:
+                    pass
+                else:
+                    fence = (marker[0], len(marker))
+                    continue
+            elif marker[0] == fence[0] and len(marker) >= fence[1] and not rest.strip():
                 fence = None
-            continue
+                continue
         if fence is not None:
             continue
         match = HEADING.match(line.rstrip("\r\n"))
@@ -138,19 +143,30 @@ def extract(project, file_path, symbols, *, budget=None):
     lines = text.splitlines(keepends=True)
     entries = _parse_entries(rel, text, lines)
 
-    by_exact = {entry["name"]: entry for entry in entries}
+    by_exact = {}
     by_fold = {}
     for entry in entries:
+        by_exact.setdefault(entry["name"], []).append(entry)
         by_fold.setdefault(entry["name"].casefold(), []).append(entry)
 
-    selected = []
-    for query in symbols:
-        if query in by_exact:
-            selected.append(by_exact[query])
-        elif len(by_fold.get(query.casefold(), ())) == 1:
-            selected.append(by_fold[query.casefold()][0])
-        else:
-            raise ValueError(f"Symbol or section not found: {query}")
+    def resolve_query(query):
+        line_filter = None
+        name = query
+        qualified = QUALIFIED_LINE.match(query)
+        if qualified and query not in by_exact:
+            name, line_filter = qualified.group(1), int(qualified.group(2))
+
+        matches = by_exact.get(name) or by_fold.get(name.casefold()) or []
+        if line_filter is not None:
+            matches = [item for item in matches if item["start_line"] == line_filter]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            locations = ", ".join(str(item["start_line"]) for item in matches)
+            raise ValueError(f"Ambiguous symbol or section: {query} (lines {locations})")
+        raise ValueError(f"Symbol or section not found: {query}")
+
+    selected = [resolve_query(query) for query in symbols]
 
     # Merge overlapping or duplicate line spans so code is never emitted twice.
     selected.sort(key=lambda item: (item["start_line"], item["end_line"]))

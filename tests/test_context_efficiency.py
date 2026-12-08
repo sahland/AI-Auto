@@ -152,6 +152,21 @@ class MemoryContextEfficiencyTests(unittest.TestCase):
         self.assertEqual([r["id"] for r in tight["records"]], ["zzz-narrow-inv"])
         self.assertEqual(tight["omitted_records"], 2)
 
+    def test_broader_invariant_outranks_narrow_implementation_under_tight_budget(self):
+        self.add_approved("narrow-impl", "implementation", "src", "auth helper detail")
+        self.add_approved("root-inv", "invariant", ".", "auth security invariant")
+
+        full = self.mem("retrieve", "--scope", "src", "--tag", "auth", "--budget", "4096")
+        self.assertEqual([r["id"] for r in full["records"]], ["root-inv", "narrow-impl"])
+
+        tight_budget = len(json.dumps({
+            "instruction_digests": {}, "instruction_order": [], "instructions": {},
+            "omitted_records": 1, "records": [full["records"][0]],
+        }, separators=(",", ":"), sort_keys=True)) + 1
+        tight = self.mem("retrieve", "--scope", "src", "--tag", "auth", "--budget", str(tight_budget))
+        self.assertEqual([r["id"] for r in tight["records"]], ["root-inv"])
+        self.assertEqual(tight["omitted_records"], 1)
+
     def test_known_instruction_deduplicates_unchanged_and_reemits_on_change(self):
         agents = self.project / "AGENTS.md"
         gemini = self.project / "GEMINI.md"
@@ -208,6 +223,26 @@ class MemoryContextEfficiencyTests(unittest.TestCase):
         self.mem("retrieve", "--scope", "src", "--tag", "auth", "--known-instruction", "bad", "--budget", "4096", code=2)
         self.mem("retrieve", "--scope", "src", "--tag", "auth", "--known-instruction", "AGENTS.md=nothex", "--budget", "4096", code=2)
 
+    def test_validate_details_identifies_changed_sources_without_reapproving(self):
+        self.add_approved("inv-1", "invariant", "src", "auth check")
+        fresh = self.mem("validate", "--details")
+        self.assertEqual(fresh["inv-1"]["status"], "approved")
+        self.assertEqual(fresh["inv-1"]["changed_sources"], [])
+
+        (self.project / "src/a.py").write_text("x = 2\n", encoding="utf-8")
+        stale_proc = run_cli(
+            "memory", "--project", str(self.project), "--store", str(self.store),
+            "validate", "--details",
+        )
+        self.assertEqual(stale_proc.returncode, 1)
+        stale = json.loads(stale_proc.stdout)
+        self.assertEqual(stale["inv-1"]["status"], "stale")
+        self.assertEqual(stale["inv-1"]["changed_sources"], ["src/a.py"])
+        # Default validate output stays compact {id: status}.
+        plain = run_cli("memory", "--project", str(self.project), "--store", str(self.store), "validate")
+        self.assertEqual(plain.returncode, 1)
+        self.assertEqual(json.loads(plain.stdout), {"inv-1": "stale"})
+
 
 class ReplayMeasurementTests(unittest.TestCase):
     def test_replay_multi_read_targets_reduces_reads_and_bytes_with_full_coverage(self):
@@ -235,6 +270,58 @@ class ReplayMeasurementTests(unittest.TestCase):
         self.assertEqual(baseline_reads, 12)
         self.assertEqual(targeted_reads, 5)
         self.assertLess(targeted_bytes, full_bytes)
+
+    def test_ambiguous_symbols_nested_fences_and_trailing_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            (project / "props.py").write_text(
+                "class Box:\n"
+                "    @property\n"
+                "    def val(self):\n"
+                "        return 1\n"
+                "\n"
+                "    @val.setter\n"
+                "    def val(self, v):\n"
+                "        self._v = v\n",
+                encoding="utf-8",
+            )
+            (project / "guide.md").write_text(
+                "# Guide\n"
+                "## C#\n"
+                "````markdown\n"
+                "```sh\n"
+                "# not a heading\n"
+                "```\n"
+                "````\n"
+                "still in C# section\n"
+                "## Usage ##\n"
+                "first usage\n"
+                "### Usage\n"
+                "nested usage\n",
+                encoding="utf-8",
+            )
+            proj_key = {"project": str(project), "root_identity": list(identity(project.stat()))}
+
+            # Duplicate Python property/setter raises Ambiguous; @line disambiguates.
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                navigate.extract(proj_key, "props.py", ["Box.val"])
+            getter = navigate.extract(proj_key, "props.py", ["Box.val@2"])
+            self.assertIn("@property", getter["sections"][0]["text"])
+            self.assertNotIn("@val.setter", getter["sections"][0]["text"])
+            setter = navigate.extract(proj_key, "props.py", ["Box.val@6"])
+            self.assertIn("@val.setter", setter["sections"][0]["text"])
+
+            # Markdown: C# keeps #, 4-backtick nested fence doesn't close early, duplicate Usage raises Ambiguous.
+            md_outline = navigate.outline(proj_key, "guide.md")
+            names = [e["name"] for e in md_outline["entries"]]
+            self.assertEqual(names, ["Guide", "C#", "Usage", "Usage"])
+            csharp = navigate.extract(proj_key, "guide.md", ["C#"])
+            self.assertIn("still in C# section", csharp["sections"][0]["text"])
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                navigate.extract(proj_key, "guide.md", ["Usage"])
+            first_usage = navigate.extract(proj_key, "guide.md", ["Usage@9"])
+            self.assertIn("first usage", first_usage["sections"][0]["text"])
 
 
 if __name__ == "__main__":

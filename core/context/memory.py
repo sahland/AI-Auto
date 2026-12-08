@@ -382,7 +382,7 @@ def bounded_context(args, project, records):
         if terms <= words(searchable):
             relevant.append(record)
             ranked.append((
-                (-len(record_scope.parts), CATEGORY_PRIORITY[record["category"]], record["id"]),
+                (CATEGORY_PRIORITY[record["category"]], -len(record_scope.parts), record["id"]),
                 {
                     "id": record["id"], "category": record["category"],
                     "statement": record["statement"], "scope": record["scope"],
@@ -443,6 +443,30 @@ def run(args, project, store):
         save_record(store, record, lambda: revalidate_sources(project, (record,)))
         return record, 0
     if args.memory_action == "validate":
+        if getattr(args, "details", False):
+            digests = {}
+            details = {}
+            for key, record in records.items():
+                changed = []
+                for source in record["sources"]:
+                    name = source["path"]
+                    if name not in digests:
+                        try:
+                            digests[name] = digest_source(project, name)
+                        except SourceChanged:
+                            raise
+                        except (OSError, ValueError):
+                            digests[name] = None
+                    if digests[name] != source["sha256"]:
+                        changed.append(name)
+                details[key] = {
+                    "status": record["status"],
+                    "category": record["category"],
+                    "scope": record["scope"],
+                    "sources": [source["path"] for source in record["sources"]],
+                    "changed_sources": changed,
+                }
+            return details, int(any(item["status"] == "stale" for item in details.values()))
         statuses = {key: record["status"] for key, record in records.items()}
         return statuses, int("stale" in statuses.values())
     result = bounded_context(args, project, records)
@@ -491,7 +515,8 @@ def add_memory_command(commands):
     approve.add_argument("--approved-by", required=True)
     approve.add_argument("--expect", required=True)
     approve.add_argument("--evidence-ref")
-    actions.add_parser("validate", allow_abbrev=False)
+    validate_cmd = actions.add_parser("validate", allow_abbrev=False)
+    validate_cmd.add_argument("--details", action="store_true")
     retrieve = actions.add_parser("retrieve", allow_abbrev=False)
     retrieve.add_argument("--scope", required=True)
     retrieve.add_argument("--term", action="append", default=[])
