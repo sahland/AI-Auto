@@ -21,6 +21,14 @@ from core.quality.receipt import log_digest, read_json_object, valid_timestamp
 
 
 CATEGORIES = ("architecture", "invariant", "decision", "failure", "verification", "implementation")
+CATEGORY_PRIORITY = {
+    "invariant": 0,
+    "failure": 1,
+    "verification": 2,
+    "architecture": 3,
+    "decision": 4,
+    "implementation": 5,
+}
 RECORD_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 FIELDS = {"schema_version", "project", "root_identity", "id", "category",
           "statement", "scope", "tags", "sources"}
@@ -326,6 +334,21 @@ def read_instruction(stream, budget):
     return content, stamp(metadata)
 
 
+def parse_known_instructions(entries):
+    known = {}
+    for entry in entries or ():
+        if "=" not in entry:
+            raise ValueError("Known instruction must use PATH=SHA256 format")
+        path, digest = entry.rsplit("=", 1)
+        path = relative(path)
+        if not valid_state(digest):
+            raise ValueError("Known instruction digest must be a 64-character lowercase SHA-256 hex string")
+        if path in known and known[path] != digest:
+            raise ValueError("Conflicting known instruction digests")
+        known[path] = digest
+    return known
+
+
 def bounded_context(args, project, records):
     scope = validated_scope(project, args.scope)
     terms = set().union(*(words(term) for term in args.term))
@@ -333,8 +356,21 @@ def bounded_context(args, project, records):
     if (not terms and not tags) or args.budget <= 0:
         raise ValueError("Retrieval requires terms or tags and a positive byte budget")
 
+    known = parse_known_instructions(getattr(args, "known_instruction", ()))
     instructions, order = mandatory_instructions(project, scope, args.instruction, args.budget)
-    matches = []
+    digests = {
+        name: hashlib.sha256(value[0]).hexdigest()
+        for name, value in instructions.items()
+    }
+    emitted_instructions = {}
+    unchanged = []
+    for name in order:
+        if known.get(name) == digests[name]:
+            unchanged.append(name)
+        else:
+            emitted_instructions[name] = instructions[name][0].decode("utf-8")
+
+    ranked = []
     relevant = []
     for record in records.values():
         if record["status"] != "approved" or not tags <= set(record["tags"]):
@@ -345,17 +381,25 @@ def bounded_context(args, project, records):
         searchable = " ".join([record["statement"], record["category"], *record["tags"]])
         if terms <= words(searchable):
             relevant.append(record)
-            matches.append({
-                "id": record["id"], "category": record["category"],
-                "statement": record["statement"], "scope": record["scope"],
-                "sources": [source["path"] for source in record["sources"]],
-            })
+            ranked.append((
+                (-len(record_scope.parts), CATEGORY_PRIORITY[record["category"]], record["id"]),
+                {
+                    "id": record["id"], "category": record["category"],
+                    "statement": record["statement"], "scope": record["scope"],
+                    "sources": [source["path"] for source in record["sources"]],
+                },
+            ))
+    ranked.sort(key=lambda item: item[0])
+    matches = [item[1] for item in ranked]
 
     result = {
-        "instructions": {name: value[0].decode("utf-8") for name, value in instructions.items()},
+        "instructions": emitted_instructions,
         "instruction_order": order,
+        "instruction_digests": digests,
         "records": [], "omitted_records": len(matches),
     }
+    if unchanged:
+        result["unchanged_instructions"] = unchanged
     envelope = len(encode(result)) + 1
     if envelope > args.budget:
         raise ValueError("Byte budget cannot fit mandatory instructions and output metadata")
@@ -453,4 +497,5 @@ def add_memory_command(commands):
     retrieve.add_argument("--term", action="append", default=[])
     retrieve.add_argument("--tag", action="append", default=[])
     retrieve.add_argument("--instruction", action="append", default=[])
+    retrieve.add_argument("--known-instruction", action="append", default=[], metavar="PATH=SHA256")
     retrieve.add_argument("--budget", type=int, required=True)

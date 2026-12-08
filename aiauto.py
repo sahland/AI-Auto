@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.context.memory import add_memory_command, memory_command
+from core.context.navigate import add_inspect_command, inspect_command
 from core.routing.router import TaskAssessment, route
 from core.execution.protocol import required_phases
 from core.execution.task import add_task_command, task_command
@@ -325,6 +326,7 @@ def main():
     diagnostic.add_argument("--expect-commit", type=commit_id, action=SetOnce)
     diagnostic.add_argument("--runtime", choices=RUNTIMES, default="codex")
     add_memory_command(commands)
+    add_inspect_command(commands)
     add_task_command(commands, SetOnce)
 
     validation = commands.add_parser("validate")
@@ -419,6 +421,9 @@ def main():
 
     if args.command == "memory":
         return memory_command(args)
+
+    if args.command == "inspect":
+        return inspect_command(args)
 
     if args.command == "doctor":
         return doctor(args.expect_commit, runtime=args.runtime)

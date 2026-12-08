@@ -556,6 +556,7 @@ def add_task_command(commands, singleton):
     context.add_argument("--term", action="append", default=[])
     context.add_argument("--tag", action="append", default=[])
     context.add_argument("--instruction", action="append", default=[])
+    context.add_argument("--known-instruction", action="append", default=[], metavar="PATH=SHA256")
     context.add_argument("--budget", type=int, required=True)
     context.add_argument("--record", action="store_true")
     context.set_defaults(memory_action="retrieve")
@@ -586,6 +587,7 @@ def add_task_command(commands, singleton):
         execute.add_argument("--scope", default=".")
         execute.add_argument("--term", action="append", default=[])
         execute.add_argument("--instruction", action="append", default=[])
+        execute.add_argument("--known-instruction", action="append", default=[], metavar="PATH=SHA256")
         execute.add_argument("--budget", type=int, default=4096)
         execute.set_defaults(task_action="execute", daily=name == "advance",
                              memory_action="retrieve", tag=[],
