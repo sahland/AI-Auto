@@ -404,6 +404,199 @@ class AntigravityLifecycleSmokeTests(unittest.TestCase):
             self.assertEqual(d["economics"]["interactive_usage"], "unknown")
             self.assertEqual(d["economics"]["memory_retrievals"], 1)
 
+    def test_verify_local_invalid_combinations_rejected_without_mutation(self):
+        from adapters.codex import task_execution
+        from core.quality.fingerprint import workspace_snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_home = base / "home"
+            fake_home.mkdir()
+            coordination = base / "coordination"
+            project = base / "repo"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.email", "dev@example.test"], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.name", "Dev"], check=True)
+            (project / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (project / "check.py").write_text("import app\nassert app.VALUE == 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(project), "add", "app.py", "check.py"], check=True)
+            subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "init"], check=True)
+
+            task_store = base / "tasks"
+            contract_path = base / "contract.json"
+            contract_path.write_text(json.dumps({
+                "schema_version": 1,
+                "project": str(project),
+                "task_id": "ag-verify-guard-1",
+                "scope": "Update app.VALUE to 2",
+                "authorization": "verified",
+                "risk": "ordinary",
+                "complexity": "bounded",
+                "checks": {"unit": [sys.executable, "-B", "check.py"]},
+                "phases": ["INSPECT", "IMPLEMENT", "VERIFY"],
+                "independent_review": False,
+            }), encoding="utf-8")
+            task_base = ["task", "--project", str(project), "--store", str(task_store), "--id", "ag-verify-guard-1"]
+
+            def call(*args):
+                code = (
+                    "import sys; from pathlib import Path; import aiauto; "
+                    "from adapters.codex import task_execution; "
+                    "root = Path(sys.argv.pop(1)); "
+                    "task_execution.coordination_root = lambda: root; "
+                    "raise SystemExit(aiauto.main())"
+                )
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", code, str(coordination), *args],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    env=os.environ | {"HOME": str(fake_home)},
+                )
+
+            self.assertEqual(call(*task_base, "start", "--contract", str(contract_path), "--implementer-id", "antigravity").returncode, 0)
+            self.assertEqual(call("task", "--project", str(project), "upgrade", "--confirm-inventory", "--include-store", str(task_store)).returncode, 0)
+
+            before_status = json.loads(call(*task_base, "status").stdout)
+            invalid_invocations = [
+                ("advance", "--complete", "INSPECT", "--verify-local"),
+                ("advance", "--complete", "PLAN", "--verify-local"),
+                ("advance", "--complete", "INSPECT", "--interactive", "start", "--verify-local"),
+                ("advance", "--interactive", "start", "--verify-local"),
+                ("advance", "--interactive", "failed", "--verify-local"),
+                ("advance", "--register-check", "unit", "--verify-local"),
+                ("advance", "--complete", "IMPLEMENT", "--register-check", "unit", "--verify-local"),
+                ("advance", "--allow-inference", "--verify-local"),
+                ("advance", "--reconcile", "fake-attempt", "--verify-local"),
+                ("advance", "--usage", "fake-attempt", str(base / "rollout.jsonl"), "--verify-local"),
+                ("advance", "--review", str(base / "review.json"), "--verify-local"),
+            ]
+            for extra in invalid_invocations:
+                proc = call(*task_base, *extra)
+                self.assertEqual(proc.returncode, 2, f"Expected BLOCKED for {extra}: {proc.stdout} {proc.stderr}")
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["outcome"], "BLOCKED", extra)
+                self.assertIn("--verify-local", payload["reason"], extra)
+
+            after_status = json.loads(call(*task_base, "status").stdout)
+            self.assertEqual(after_status["revision"], before_status["revision"])
+            self.assertEqual(after_status["completed"], [])
+            self.assertEqual(after_status.get("interactive_attempts", []), [])
+            self.assertEqual(after_status["attempts"], [])
+            self.assertEqual(after_status["checkpoints"], before_status["checkpoints"])
+
+            with patch.object(task_execution, "coordination_root", return_value=coordination):
+                with task_execution.checkout_execution(workspace_snapshot(project)) as (_, pending):
+                    self.assertIsNone(pending)
+
+            # Valid combined workflow (--complete INSPECT --interactive start, then --complete IMPLEMENT --verify-local) still works.
+            step1 = call(*task_base, "advance", "--complete", "INSPECT", "--interactive", "start")
+            self.assertEqual(step1.returncode, 2, step1.stderr)
+            self.assertEqual(json.loads(step1.stdout)["next_action"], "inspect_implementation")
+
+            (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+            step2 = call(*task_base, "advance", "--complete", "IMPLEMENT", "--verify-local")
+            self.assertEqual(step2.returncode, 0, step2.stdout + step2.stderr)
+            s2 = json.loads(step2.stdout)
+            self.assertEqual(s2["next_action"], "done")
+            self.assertEqual(s2["outcome"], "ACCEPTED")
+            self.assertEqual(s2["economics"]["outcome"], "ACCEPTED")
+
+    def test_interrupted_combined_transition_recovery(self):
+        import hashlib
+        from adapters.codex import task_execution
+        from core.context import memory
+        from core.quality.fingerprint import workspace_snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_home = base / "home"
+            fake_home.mkdir()
+            coordination = base / "coordination"
+            project = base / "repo"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.email", "dev@example.test"], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.name", "Dev"], check=True)
+            (project / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (project / "check.py").write_text("import app\nassert app.VALUE == 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(project), "add", "app.py", "check.py"], check=True)
+            subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "init"], check=True)
+
+            task_store = base / "tasks"
+            contract_path = base / "contract.json"
+            contract_path.write_text(json.dumps({
+                "schema_version": 1,
+                "project": str(project),
+                "task_id": "ag-interrupt-1",
+                "scope": "Update app.VALUE to 2",
+                "authorization": "verified",
+                "risk": "ordinary",
+                "complexity": "bounded",
+                "checks": {"unit": [sys.executable, "-B", "check.py"]},
+                "phases": ["INSPECT", "IMPLEMENT", "VERIFY"],
+                "independent_review": False,
+            }), encoding="utf-8")
+            task_base = ["task", "--project", str(project), "--store", str(task_store), "--id", "ag-interrupt-1"]
+
+            def call(*args):
+                code = (
+                    "import sys; from pathlib import Path; import aiauto; "
+                    "from adapters.codex import task_execution; "
+                    "root = Path(sys.argv.pop(1)); "
+                    "task_execution.coordination_root = lambda: root; "
+                    "raise SystemExit(aiauto.main())"
+                )
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", code, str(coordination), *args],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    env=os.environ | {"HOME": str(fake_home)},
+                )
+
+            self.assertEqual(call(*task_base, "start", "--contract", str(contract_path), "--implementer-id", "antigravity").returncode, 0)
+            self.assertEqual(call("task", "--project", str(project), "upgrade", "--confirm-inventory", "--include-store", str(task_store)).returncode, 0)
+
+            # Simulate interruption mid-combined `--complete INSPECT --interactive start`:
+            # INSPECT is durably recorded and checkout execution.json holds a pending interactive reservation,
+            # before the task record logs the interactive attempt.
+            self.assertEqual(call(*task_base, "advance", "--complete", "INSPECT").returncode, 2)
+            current = workspace_snapshot(project)
+            proj_key = {"project": str(current.root), "root_identity": list(current.root_identity)}
+            task_key = hashlib.sha256("ag-interrupt-1".encode("utf-8")).hexdigest()
+            orphan_id = "orphanattempt1234"
+            with patch.object(task_execution, "coordination_root", return_value=coordination):
+                with memory.store_directory(task_store, proj_key, create=False) as store:
+                    owner = {"task": task_key, "store": task_execution.store_identity(store)}
+                    with task_execution.checkout_execution(current) as (shared, _):
+                        task_execution.set_pending(shared, {**owner, "id": orphan_id, "kind": "interactive"})
+
+            # Subsequent advance is blocked until explicit reconciliation.
+            blocked = call(*task_base, "advance", "--interactive", "start")
+            self.assertEqual(blocked.returncode, 2)
+            self.assertIn(orphan_id, json.loads(blocked.stdout)["reason"])
+            self.assertIn("reconciliation", json.loads(blocked.stdout)["reason"])
+
+            # Explicit reconciliation records INTERRUPTED and clears checkout reservation.
+            reconciled = call(*task_base, "advance", "--reconcile", orphan_id)
+            self.assertEqual(reconciled.returncode, 2, reconciled.stderr)
+            self.assertEqual(json.loads(reconciled.stdout)["next_action"], "authorize_inference_or_implement_manually")
+
+            status = json.loads(call(*task_base, "status").stdout)
+            self.assertEqual(status["completed"], ["INSPECT"])
+            self.assertEqual(status["interactive_attempts"], [{"id": orphan_id, "status": "INTERRUPTED"}])
+
+            # Fresh attempt + combined close & local verification now succeeds.
+            restarted = call(*task_base, "advance", "--interactive", "start")
+            self.assertEqual(restarted.returncode, 2, restarted.stderr)
+            (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            finished = call(*task_base, "advance", "--complete", "IMPLEMENT", "--verify-local")
+            self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+            self.assertEqual(json.loads(finished.stdout)["outcome"], "ACCEPTED")
+
 
 if __name__ == "__main__":
     unittest.main()

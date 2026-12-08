@@ -74,6 +74,15 @@ The separate commands (`task context --record`, `advance --complete INSPECT`, `a
 
 ## 4. Interruption recovery
 
+Combined `advance` operations are **preflight-validated, not crash-atomic**: invalid flag or phase combinations are rejected before any write, but valid combined calls still write durable checkpoints in sequence across the task store and checkout coordination store. If a combined call is interrupted mid-flight (or the workspace changes between checkpoints), inspect `task status` first and recover from the durable state reached:
+
+- **Interrupted `--complete INSPECT|PLAN --interactive start`**:
+  - If interrupted after recording `INSPECT`/`PLAN` and before reserving the interactive attempt: `INSPECT`/`PLAN` remains recorded; retrieve memory (if needed) and start the attempt with `task advance --interactive start`.
+  - If interrupted after writing the checkout-level reservation (`execution.json`) and before the task record logs the attempt: `INSPECT`/`PLAN` remains recorded and `advance` blocks until the checkout reservation is cleared. Confirm no work is in flight, reconcile explicitly with `task advance --reconcile ATTEMPT_ID`, and then start a new attempt.
+- **Interrupted `--complete IMPLEMENT|EXECUTE --register-check CHECK`**:
+  - `IMPLEMENT`/`EXECUTE` may be recorded and the interactive attempt closed (`INSPECTED`) before check registration completes (or before the checkout reservation is cleared, in which case reconcile with `task advance --reconcile ATTEMPT_ID`). After confirming state in `task status`, run `task advance --register-check CHECK` if unregistered, or recover the unused handoff with `task status --show-handoff CHECK` if registration succeeded.
+- **Interrupted `--complete IMPLEMENT|EXECUTE --verify-local`**:
+  - `IMPLEMENT`/`EXECUTE` is recorded and the interactive attempt closed before local checks execute. If a check is interrupted or fails, `IMPLEMENT`/`EXECUTE` stays recorded and the attempt records its interrupted/failed status; inspect `task status` and re-run `task advance --verify-local` once ready.
 - **Ambiguous/interrupted host check**: Inspect `task status`. Once confirmed no process is in flight, recover an unused managed host command with `task status --show-handoff CHECK`.
 - **Interrupted interactive attempt**: Confirm the previous session stopped, then reconcile explicitly with `task advance --reconcile ATTEMPT_ID`.
 - **Failed interactive attempt**: Close with `task advance --interactive failed` before deciding whether to authorize a new attempt.
@@ -88,7 +97,7 @@ python3 -m aiauto measure --runtime antigravity \
 ```
 
 Counter semantics (empirically inferred from local transcripts; Antigravity does not document this schema, and the report carries `counter_semantics: "inferred"`):
-- Each `PLANNER_RESPONSE` (`source: "MODEL"`) record is a per-step, non-cumulative model call keyed by `step_index`. Only `DONE` steps are counted; a step seen only as non-`DONE` marks the report `INCOMPLETE`.
+- Each `PLANNER_RESPONSE` (`source: "MODEL"`) record is a per-step, non-cumulative model call keyed by `step_index`. Only `DONE` steps are counted: `RUNNING` followed by `DONE` completes the step, while a step never reaching `DONE`, a non-`RUNNING` non-`DONE` status, or a contradictory non-`DONE` observation after `DONE` marks the report `INCOMPLETE`.
 - Raw `cache_read_tokens` exceeds raw `input_tokens` in nearly every observed step, so `input_tokens` cannot include cached input. It is reported as `uncached_input_tokens`; `cache_read_tokens` as `cached_input_tokens`; `total_input_tokens` is their sum.
 - `output_tokens` is reported per step; whether it includes thinking tokens is unknown. `cache_write_input_tokens` and `reasoning_output_tokens` are unreported and remain `null`.
 - Whether a transcript covers every model call (subagents, background models) is unknown.

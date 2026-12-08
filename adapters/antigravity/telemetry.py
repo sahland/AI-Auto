@@ -104,6 +104,7 @@ def _build_usage_summary(steps):
 def analyze(lines):
     seen_steps = {}
     unfinished = set()
+    non_done_final = set()
     total_records = 0
     planner_records = 0
     duplicate_steps = 0
@@ -136,8 +137,14 @@ def analyze(lines):
 
         status = record.get("status")
         if status != "DONE":
-            # A later DONE record for the same step supersedes this observation.
-            unfinished.add(step_index)
+            if step_index in seen_steps:
+                # A non-DONE observation after DONE contradicts the completed step.
+                conflicting_steps += 1
+            elif status == "RUNNING":
+                # A later DONE record for the same step supersedes RUNNING.
+                unfinished.add(step_index)
+            else:
+                non_done_final.add(step_index)
             continue
 
         model = record.get("model")
@@ -178,7 +185,7 @@ def analyze(lines):
         if missing_counter:
             missing_counter_steps += 1
 
-    incomplete_steps = missing_counter_steps + len(unfinished - seen_steps.keys())
+    incomplete_steps = missing_counter_steps + len((unfinished - seen_steps.keys()) | non_done_final)
 
     ordered_steps = [seen_steps[idx] for idx in sorted(seen_steps)]
     models = sorted({step["model"] for step in ordered_steps})

@@ -93,8 +93,36 @@ class AntigravityTelemetryTests(unittest.TestCase):
         running = {**step1, "status": "RUNNING"}
         superseded = analyze(jsonl([running, step1]))
         self.assertEqual(superseded.status, "MEASURED")
+        self.assertEqual(superseded.counter_semantics, "inferred")
         self.assertEqual(superseded.incomplete_steps, 0)
+        self.assertEqual(superseded.conflicting_steps, 0)
         self.assertEqual(superseded.unique_steps, 1)
+
+        # RUNNING -> DONE -> identical DONE deduplicates cleanly.
+        superseded_dup = analyze(jsonl([running, step1, step1]))
+        self.assertEqual(superseded_dup.status, "MEASURED")
+        self.assertEqual(superseded_dup.duplicate_steps, 1)
+        self.assertEqual(superseded_dup.incomplete_steps, 0)
+        self.assertEqual(superseded_dup.conflicting_steps, 0)
+
+        # Contradictory non-DONE observations after DONE mark the report INCOMPLETE.
+        done_then_running = analyze(jsonl([step1, running]))
+        self.assertEqual(done_then_running.status, "INCOMPLETE")
+        self.assertEqual(done_then_running.counter_semantics, "inferred")
+        self.assertEqual(done_then_running.conflicting_steps, 1)
+        self.assertEqual(done_then_running.unique_steps, 1)
+
+        error = {**step1, "status": "ERROR"}
+        done_then_error = analyze(jsonl([step1, error]))
+        self.assertEqual(done_then_error.status, "INCOMPLETE")
+        self.assertEqual(done_then_error.conflicting_steps, 1)
+        self.assertEqual(done_then_error.unique_steps, 1)
+
+        # A non-RUNNING non-DONE status before DONE is not silently cleared by DONE.
+        error_then_done = analyze(jsonl([error, step1]))
+        self.assertEqual(error_then_done.status, "INCOMPLETE")
+        self.assertEqual(error_then_done.incomplete_steps, 1)
+        self.assertEqual(error_then_done.unique_steps, 1)
 
     def test_incomplete_missing_malformed_and_invalid_records(self):
         lines = [

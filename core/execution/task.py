@@ -505,6 +505,11 @@ def task_command(args):
             exclusive or args.complete not in (None, "IMPLEMENT", "EXECUTE")
         ):
             raise ValueError("--register-check combines only with --complete IMPLEMENT|EXECUTE")
+        if getattr(args, "daily", False) and getattr(args, "verify_local", False) and (
+            exclusive or interactive is not None or getattr(args, "register_check", None) is not None
+            or args.complete not in (None, "IMPLEMENT", "EXECUTE")
+        ):
+            raise ValueError("--verify-local combines only with --complete IMPLEMENT|EXECUTE")
         current = workspace_snapshot(args.project)
         project = {"project": str(current.root), "root_identity": list(current.root_identity)}
         if args.task_action == "upgrade":
