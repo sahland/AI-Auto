@@ -104,3 +104,13 @@ Counter semantics (empirically inferred from local transcripts; Antigravity does
 - No billing, pricing, quota, or savings estimates are computed.
 
 From a sandboxed agent terminal, `~/.gemini/antigravity` may be unreadable (`BLOCKED`); run the command from a host terminal.
+
+To preview a step slice or explicitly associate a scoped step range with an interactive task attempt (prevents double counting across tasks and attempts; requires explicit `START:END` boundaries):
+
+```sh
+python3 -m aiauto measure --runtime antigravity --file /path/to/transcript.jsonl --steps 10:25
+python3 -m aiauto task --project "$project" --id "$task_id" advance \
+  --usage "$attempt_id" /path/to/transcript.jsonl --steps 10:25
+```
+
+Whole-conversation usage is reported separately from scoped task usage, `counter_semantics` remains `inferred`, `interactive_usage` remains `unknown`, and `completeness.implementation_usage` remains `incomplete`.

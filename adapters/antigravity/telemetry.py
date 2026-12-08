@@ -1,16 +1,19 @@
 """Read-only Antigravity local transcript telemetry importer."""
 
 import argparse
+import hashlib
 import io
 import json
 import os
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from core.quality.artifacts import artifact
+from core.quality.artifacts import artifact, identity
 
 
 MAX_BYTES = 64 * 1024 * 1024
+STEP_RANGE = re.compile(r"^([0-9]+):([0-9]+)$")
 
 COUNTER_MAP = (
     ("input_tokens", "uncached_input_tokens"),
@@ -101,7 +104,19 @@ def _build_usage_summary(steps):
     }
 
 
-def analyze(lines):
+def parse_step_range(value):
+    if not isinstance(value, str):
+        raise ValueError("Step range must use START:END format")
+    match = STEP_RANGE.fullmatch(value.strip())
+    if not match:
+        raise ValueError("Step range must use non-negative START:END integers")
+    start, end = int(match.group(1)), int(match.group(2))
+    if start > end:
+        raise ValueError("Step range START must not exceed END")
+    return start, end
+
+
+def analyze(lines, *, step_range=None):
     seen_steps = {}
     unfinished = set()
     non_done_final = set()
@@ -129,11 +144,17 @@ def analyze(lines):
         if record.get("type") != "PLANNER_RESPONSE" or record.get("source") != "MODEL":
             continue
 
-        planner_records += 1
         step_index = record.get("step_index")
         if not _nonneg_int(step_index):
-            invalid_records += 1
+            if step_range is None:
+                planner_records += 1
+                invalid_records += 1
             continue
+
+        if step_range is not None and not (step_range[0] <= step_index <= step_range[1]):
+            continue
+
+        planner_records += 1
 
         status = record.get("status")
         if status != "DONE":
@@ -240,10 +261,11 @@ def analyze(lines):
     )
 
 
-def analyze_file(path):
+def _read_transcript_bytes(path):
     target = Path(path).expanduser()
     with artifact(target, None) as location:
-        if location.metadata().st_size > MAX_BYTES:
+        meta = location.metadata()
+        if meta.st_size > MAX_BYTES:
             raise ValueError("Transcript exceeds maximum supported size")
         with location.open() as stream:
             data = stream.read(MAX_BYTES + 1)
@@ -251,7 +273,45 @@ def analyze_file(path):
                 raise ValueError("Transcript exceeds maximum supported size")
             if os.fstat(stream.fileno()).st_size != len(data):
                 raise ValueError("Transcript size changed during read")
-    return analyze(io.BytesIO(data))
+        file_id = list(identity(meta))
+    return data, file_id
+
+
+def _conversation_identity(data, file_id):
+    for raw in io.BytesIO(data):
+        if not raw.strip():
+            continue
+        try:
+            record = _json_record(raw)
+        except (ValueError, UnicodeError):
+            break
+        if record.get("step_index") == 0:
+            payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            return hashlib.sha256(b"antigravity:step0:" + payload).hexdigest()
+        break
+    return hashlib.sha256(
+        json.dumps(["antigravity", "file", file_id], separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+
+
+def analyze_file(path, *, step_range=None):
+    data, _ = _read_transcript_bytes(path)
+    return analyze(io.BytesIO(data), step_range=step_range)
+
+
+def analyze_scoped_file(path, start_step, end_step):
+    if not (_nonneg_int(start_step) and _nonneg_int(end_step) and start_step <= end_step):
+        raise ValueError("Invalid step range")
+    data, file_id = _read_transcript_bytes(path)
+    conversation = analyze(io.BytesIO(data))
+    scoped = analyze(io.BytesIO(data), step_range=(start_step, end_step))
+    conv_key = _conversation_identity(data, file_id)
+    return {
+        "conversation_key": conv_key,
+        "step_range": [start_step, end_step],
+        "scoped": asdict(scoped),
+        "conversation": asdict(conversation),
+    }
 
 
 def main(argv=None):
@@ -259,9 +319,24 @@ def main(argv=None):
         description="Inspect an explicitly selected local Antigravity transcript."
     )
     parser.add_argument("--file", type=Path, required=True)
+    parser.add_argument("--steps", type=parse_step_range)
     args = parser.parse_args(argv)
 
     try:
+        if args.steps is not None:
+            result = analyze_scoped_file(args.file, *args.steps)
+            print(json.dumps({
+                "runtime": "antigravity",
+                "counter_semantics": "inferred",
+                "attribution": "operator_scoped",
+                "step_range": result["step_range"],
+                "scoped": result["scoped"],
+                "conversation": {
+                    key: result["conversation"][key]
+                    for key in ("status", "unique_steps", "models", "usage")
+                },
+            }, indent=2, ensure_ascii=False))
+            return 0
         report = analyze_file(args.file)
     except (OSError, ValueError) as error:
         print(json.dumps({"status": "BLOCKED", "reason": str(error)}, indent=2))

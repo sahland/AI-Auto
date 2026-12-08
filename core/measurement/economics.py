@@ -87,6 +87,36 @@ def duration_status(attempts):
                         for item in attempts)
 
 
+def interactive_observation(entry):
+    raw = entry.get("usage")
+    if not raw:
+        return observed_usage({})
+    scoped = raw["scoped"]
+    counters = scoped["usage"]
+    models = scoped.get("models", [])
+    return {
+        "tokens": {
+            "input_tokens": counters["total_input_tokens"],
+            "cached_input_tokens": counters["cached_input_tokens"],
+            "cache_write_input_tokens": counters["cache_write_input_tokens"],
+            "output_tokens": counters["output_tokens"],
+            "reasoning_output_tokens": counters["reasoning_output_tokens"],
+            "total_tokens": counters["total_tokens"],
+        },
+        "usage_status": raw["status"],
+        "attribution": raw["attribution"],
+        "counter_semantics": raw["counter_semantics"],
+        "step_range": raw["step_range"],
+        "binding_ref": raw["binding_ref"],
+        "scoped_steps": scoped["unique_steps"],
+        "uncached_input_tokens": counters["uncached_input_tokens"],
+        "cache_hit_ratio": counters["cache_hit_ratio"],
+        "observed_model": models[0] if len(models) == 1 else None,
+        "observed_models": models,
+        "conversation_usage": raw["conversation"],
+    }
+
+
 def report(state, decision, checks, current, contract, original):
     logical_id = hashlib.sha256(encode([state["project"], state["root_identity"], original])).hexdigest()
     latest = {entry["check_id"]: entry["attempt_id"] for entry in state["attempts"]}
@@ -96,9 +126,10 @@ def report(state, decision, checks, current, contract, original):
         for entry in state["attempts"]
     ]
     implementation_attempts = [
-        {**entry, "mode": "deterministic" if contract.selected_route.profile == "deterministic"
+        {"id": entry["id"], "status": entry["status"],
+         "mode": "deterministic" if contract.selected_route.profile == "deterministic"
          else "interactive", "duration_seconds": None, "requested_model": None,
-         **observed_usage({})}
+         **interactive_observation(entry)}
         for entry in state.get("interactive_attempts", [])
     ]
     native = state.get("execution")
@@ -137,6 +168,7 @@ def report(state, decision, checks, current, contract, original):
 def compact(report):
     implementations = {}
     native_usage = None
+    scoped_interactive = []
     for attempt in report["implementation_attempts"]:
         mode = attempt["mode"]
         implementations.setdefault(mode, Counter())[attempt["status"]] += 1
@@ -144,7 +176,15 @@ def compact(report):
             native_usage = {key: attempt[key] for key in (
                 "usage_status", "tokens", "duration_seconds", "requested_model", "observed_model",
             )}
-    return {
+        elif mode == "interactive" and attempt.get("attribution") == "operator_scoped":
+            scoped_interactive.append({
+                key: attempt[key] for key in (
+                    "id", "usage_status", "attribution", "counter_semantics",
+                    "step_range", "scoped_steps", "tokens", "uncached_input_tokens",
+                    "cache_hit_ratio", "observed_models",
+                )
+            })
+    result = {
         **{key: report[key] for key in (
             "task_id", "logical_task_id", "outcome", "last_recorded_outcome",
             "verification_duration_seconds", "memory_retrievals",
@@ -156,3 +196,6 @@ def compact(report):
         "native_usage": native_usage,
         "interactive_usage": "unknown" if "interactive" in implementations else None,
     }
+    if scoped_interactive:
+        result["scoped_interactive_usage"] = scoped_interactive
+    return result

@@ -198,6 +198,143 @@ class AntigravityTelemetryTests(unittest.TestCase):
             self.assertEqual(payload["usage"]["total_tokens"], 2100)
             self.assertEqual(analyze_file(real).usage["cached_input_tokens"], 1600)
 
+            # Scoped preview via --steps separates scoped slice from whole conversation.
+            scoped_ok = run_cli("measure", "--runtime", "antigravity", "--file", str(real), "--steps", "1:1")
+            self.assertEqual(scoped_ok.returncode, 0, scoped_ok.stderr)
+            sp = json.loads(scoped_ok.stdout)
+            self.assertEqual(sp["counter_semantics"], "inferred")
+            self.assertEqual(sp["attribution"], "operator_scoped")
+            self.assertEqual(sp["step_range"], [1, 1])
+            self.assertEqual(sp["scoped"]["usage"]["total_input_tokens"], 2000)
+            self.assertEqual(sp["conversation"]["unique_steps"], 1)
+
+            # Invalid --steps or --steps with codex rejected.
+            self.assertEqual(run_cli("measure", "--runtime", "antigravity", "--file", str(real), "--steps", "5:2").returncode, 2)
+            self.assertEqual(run_cli("measure", "--runtime", "codex", "--file", str(real), "--steps", "1:1").returncode, 2)
+
+
+class AntigravityTaskAttributionTests(unittest.TestCase):
+    def _setup_repo_and_task(self, base, env, project, task_store, task_id, *, upgrade=False):
+        contract = base / f"{task_id}.json"
+        contract.write_text(json.dumps({
+            "schema_version": 1,
+            "project": str(project),
+            "task_id": task_id,
+            "scope": f"Scoped task {task_id}",
+            "authorization": "verified",
+            "risk": "ordinary",
+            "complexity": "bounded",
+            "checks": {"unit": [sys.executable, "-B", "-c", "pass"]},
+            "phases": ["INSPECT", "IMPLEMENT", "VERIFY"],
+            "independent_review": False,
+        }), encoding="utf-8")
+        tb = ["task", "--project", str(project), "--store", str(task_store), "--id", task_id]
+        proc = subprocess.run([sys.executable, "-B", "-m", "aiauto", *tb, "start", "--contract", str(contract), "--implementer-id", "antigravity"], cwd=ROOT, capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        if upgrade:
+            up = subprocess.run([sys.executable, "-B", "-m", "aiauto", "task", "--project", str(project), "upgrade", "--confirm-inventory", "--include-store", str(task_store)], cwd=ROOT, capture_output=True, text=True, env=env)
+            self.assertEqual(up.returncode, 0, up.stderr)
+        opened = subprocess.run([sys.executable, "-B", "-m", "aiauto", *tb, "advance", "--complete", "INSPECT", "--interactive", "start"], cwd=ROOT, capture_output=True, text=True, env=env)
+        self.assertEqual(opened.returncode, 2, opened.stderr)
+        attempt_id = json.loads(opened.stdout)["interactive_attempt"]
+        done = subprocess.run([sys.executable, "-B", "-m", "aiauto", *tb, "advance", "--complete", "IMPLEMENT", "--verify-local"], cwd=ROOT, capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return tb, attempt_id
+
+    def test_scoped_attribution_prevents_double_counting_and_separates_conversation(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_home = base / "home"
+            fake_home.mkdir()
+            env = os.environ | {"HOME": str(fake_home)}
+            project = base / "repo"
+            project.mkdir()
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.email", "d@e.t"], check=True)
+            subprocess.run(["git", "-C", str(project), "config", "user.name", "D"], check=True)
+            (project / "README.md").write_text("# Demo\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(project), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(project), "commit", "-q", "-m", "init"], check=True)
+
+            transcript = base / "transcript.jsonl"
+            transcript.write_text("".join(jsonl([
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "multi-task session"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "model": "gemini-4-neon-medium", "input_tokens": 1000, "cache_read_tokens": 9000, "output_tokens": 200},
+                {"step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "model": "gemini-4-neon-medium", "input_tokens": 500, "cache_read_tokens": 10200, "output_tokens": 150},
+                {"step_index": 12, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "model": "claude-opus-5-5-medium", "input_tokens": 2000, "cache_read_tokens": 11000, "output_tokens": 300},
+                {"step_index": 18, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                 "model": "claude-opus-5-5-medium", "input_tokens": 800, "output_tokens": 100},
+            ])), encoding="utf-8")
+
+            task_store = base / "tasks"
+            tb1, att1 = self._setup_repo_and_task(base, env, project, task_store, "ag-t1", upgrade=True)
+            tb2, att2 = self._setup_repo_and_task(base, env, project, task_store, "ag-t2", upgrade=False)
+
+            def run_env(*args):
+                return subprocess.run([sys.executable, "-B", "-m", "aiauto", *args], cwd=ROOT, capture_output=True, text=True, env=env)
+
+            # Omitting --steps is rejected (never attribute whole conversation without boundaries).
+            no_steps = run_env(*tb1, "advance", "--usage", att1, str(transcript))
+            self.assertEqual(no_steps.returncode, 2)
+            self.assertIn("--steps", json.loads(no_steps.stdout)["reason"])
+
+            # Empty step range is rejected.
+            empty_range = run_env(*tb1, "advance", "--usage", att1, str(transcript), "--steps", "6:11")
+            self.assertEqual(empty_range.returncode, 2)
+            self.assertIn("No Antigravity model steps", json.loads(empty_range.stdout)["reason"])
+
+            # Attribute steps 1:5 to task 1 (clean MEASURED slice).
+            ok1 = run_env(*tb1, "advance", "--usage", att1, str(transcript), "--steps", "1:5")
+            self.assertEqual(ok1.returncode, 0, ok1.stderr)
+
+            # Re-importing exact same (task, attempt, range) is idempotent.
+            idem = run_env(*tb1, "advance", "--usage", att1, str(transcript), "--steps", "1:5")
+            self.assertEqual(idem.returncode, 0, idem.stderr)
+
+            # Overlapping range on task 2 is rejected (no double counting).
+            overlap = run_env(*tb2, "advance", "--usage", att2, str(transcript), "--steps", "5:12")
+            self.assertEqual(overlap.returncode, 2)
+            self.assertIn("overlaps", json.loads(overlap.stdout)["reason"])
+
+            # Disjoint range 12:18 on task 2 succeeds; step 18 misses cache_read_tokens so status is incomplete.
+            ok2 = run_env(*tb2, "advance", "--usage", att2, str(transcript), "--steps", "12:18")
+            self.assertEqual(ok2.returncode, 0, ok2.stderr)
+
+            # Inspect full and compact economics for task 1.
+            econ1 = json.loads(run_env(*tb1, "economics").stdout)
+            imp1 = econ1["implementation_attempts"][0]
+            self.assertEqual(imp1["usage_status"], "scoped_inferred")
+            self.assertEqual(imp1["counter_semantics"], "inferred")
+            self.assertEqual(imp1["attribution"], "operator_scoped")
+            self.assertEqual(imp1["step_range"], [1, 5])
+            self.assertEqual(imp1["tokens"]["input_tokens"], 20700)
+            self.assertEqual(imp1["tokens"]["cached_input_tokens"], 19200)
+            self.assertEqual(imp1["uncached_input_tokens"], 1500)
+            self.assertEqual(imp1["tokens"]["output_tokens"], 350)
+            self.assertIsNone(imp1["tokens"]["cache_write_input_tokens"])
+            self.assertIsNone(imp1["tokens"]["reasoning_output_tokens"])
+            # Whole-conversation usage is kept strictly separate from scoped task tokens.
+            self.assertEqual(imp1["conversation_usage"]["unique_steps"], 4)
+            self.assertEqual(econ1["completeness"]["implementation_usage"], "incomplete")
+
+            compact1 = json.loads(run_env(*tb1, "economics", "--compact").stdout)
+            self.assertEqual(compact1["interactive_usage"], "unknown")
+            self.assertEqual(len(compact1["scoped_interactive_usage"]), 1)
+            self.assertEqual(compact1["scoped_interactive_usage"][0]["tokens"]["input_tokens"], 20700)
+
+            # Task 2 preserves incomplete status and unknown cached/total_input counters.
+            econ2 = json.loads(run_env(*tb2, "economics").stdout)
+            imp2 = econ2["implementation_attempts"][0]
+            self.assertEqual(imp2["usage_status"], "incomplete")
+            self.assertIsNone(imp2["tokens"]["cached_input_tokens"])
+            self.assertIsNone(imp2["tokens"]["input_tokens"])
+            self.assertEqual(imp2["uncached_input_tokens"], 2800)
+            self.assertEqual(imp2["tokens"]["output_tokens"], 400)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,6 +57,79 @@ class AttributionConflict(ValueError):
     pass
 
 
+def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id):
+    from adapters.antigravity import telemetry as ag_telemetry
+
+    start_step, end_step = ag_telemetry.parse_step_range(step_range)
+    data = ag_telemetry.analyze_scoped_file(path, start_step, end_step)
+    scoped = data["scoped"]
+    conversation = data["conversation"]
+    if scoped["status"] == "NO_DATA":
+        raise ValueError("No Antigravity model steps found in the requested step range")
+
+    conv_key = data["conversation_key"]
+    claim_id = "ag-telemetry-" + conv_key
+    lock, _ = shared
+    location = Artifact(lock.path.parent / (claim_id + ".json"), lock.parent_fd, lock.excluded)
+    claim_entry = {
+        **owner, "attempt": attempt_id, "start_step": start_step, "end_step": end_step,
+    }
+    try:
+        location.metadata()
+    except FileNotFoundError:
+        claims = []
+    else:
+        with location.open() as stream:
+            existing = read_json_object(stream)
+        claims = existing.get("claims", [])
+        if existing.get("id") != claim_id or not isinstance(claims, list):
+            raise ValueError("Invalid Antigravity telemetry claim record")
+
+    duplicate = False
+    for prior in claims:
+        same_owner = (
+            prior.get("task") == owner["task"]
+            and prior.get("store") == owner["store"]
+            and prior.get("attempt") == attempt_id
+        )
+        p_start, p_end = prior.get("start_step"), prior.get("end_step")
+        if same_owner and (p_start, p_end) == (start_step, end_step):
+            duplicate = True
+            continue
+        if same_owner:
+            raise AttributionConflict(
+                "Attempt already has attributed steps for this transcript"
+            )
+        if p_start <= end_step and start_step <= p_end:
+            raise AttributionConflict(
+                "Transcript step range overlaps an already attributed task or attempt"
+            )
+
+    if not duplicate:
+        memory.save_record(shared, {"id": claim_id, "claims": [*claims, claim_entry]})
+
+    status = "scoped_inferred" if scoped["status"] == "MEASURED" else "incomplete"
+    return {
+        "runtime": "antigravity",
+        "status": status,
+        "attribution": "operator_scoped",
+        "counter_semantics": "inferred",
+        "step_range": [start_step, end_step],
+        "binding_ref": conv_key,
+        "scoped": {
+            key: scoped[key]
+            for key in (
+                "status", "unique_steps", "duplicate_steps", "conflicting_steps",
+                "incomplete_steps", "malformed_records", "invalid_records", "models", "usage",
+            )
+        },
+        "conversation": {
+            key: conversation[key]
+            for key in ("status", "unique_steps", "models", "usage")
+        },
+    }
+
+
 def native_usage(native, current, shared, owner, *, rollout=None):
     events = Path(native["directory"]) / "events.jsonl"
     prior = native["usage"]
@@ -419,12 +492,33 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
 
     if args.usage:
         execution_id, path = args.usage
+        interactive_match = next(
+            (item for item in state.get("interactive_attempts", []) if item["id"] == execution_id),
+            None,
+        )
         if execution_id == "review" and state["review"]:
+            if getattr(args, "steps", None) is not None:
+                raise ValueError("--steps applies only to interactive Antigravity attempts")
             target, key = state, "review_usage"
         elif native and execution_id == native["id"]:
+            if getattr(args, "steps", None) is not None:
+                raise ValueError("--steps applies only to interactive Antigravity attempts")
             target, key = native, "usage"
+        elif interactive_match is not None:
+            if not getattr(args, "steps", None):
+                raise ValueError(
+                    "Interactive Antigravity telemetry requires explicit --steps START:END boundaries"
+                )
+            observed = interactive_antigravity_usage(
+                path, args.steps, shared, owner, interactive_match["id"],
+            )
+            if interactive_match.get("usage") != observed:
+                interactive_match["usage"] = observed
+                checkpoint(operator="usage")
+            result, _ = report()
+            return result, 0
         else:
-            raise ValueError("Telemetry must reference a registered execution or review")
+            raise ValueError("Telemetry must reference a registered execution, interactive attempt, or review")
         if key == "usage" and native.get("codex_home"):
             observed = native_usage(native, current, shared, owner, rollout=path)
         else:

@@ -52,10 +52,35 @@ def valid_records(state, key, valid):
     return isinstance(entries, list) and all(isinstance(item, dict) and valid(item) for item in entries)
 
 
+def valid_interactive_usage(usage):
+    if not isinstance(usage, dict):
+        return False
+    required = {
+        "runtime", "status", "attribution", "counter_semantics",
+        "step_range", "binding_ref", "scoped", "conversation",
+    }
+    if usage.keys() != required:
+        return False
+    step_range = usage["step_range"]
+    return (
+        usage["runtime"] == "antigravity"
+        and usage["status"] in ("scoped_inferred", "incomplete")
+        and usage["attribution"] == "operator_scoped"
+        and usage["counter_semantics"] == "inferred"
+        and isinstance(step_range, list) and len(step_range) == 2
+        and all(type(v) is int and v >= 0 for v in step_range)
+        and step_range[0] <= step_range[1]
+        and valid_state(usage["binding_ref"])
+        and isinstance(usage["scoped"], dict)
+        and isinstance(usage["conversation"], dict)
+    )
+
+
 def valid_interactive_attempts(state):
     return valid_records(state, "interactive_attempts", lambda item: (
-        item.keys() == {"id", "status"} and nonempty(item["id"])
+        item.keys() - {"usage"} == {"id", "status"} and nonempty(item["id"])
         and item["status"] in ("STARTED", "FAILED", "INSPECTED", "INTERRUPTED")
+        and ("usage" not in item or valid_interactive_usage(item["usage"]))
     ))
 
 
@@ -510,6 +535,14 @@ def task_command(args):
             or args.complete not in (None, "IMPLEMENT", "EXECUTE")
         ):
             raise ValueError("--verify-local combines only with --complete IMPLEMENT|EXECUTE")
+        if getattr(args, "steps", None) is not None and (
+            not getattr(args, "usage", None)
+            or getattr(args, "complete", None) is not None
+            or getattr(args, "interactive", None) is not None
+            or getattr(args, "register_check", None) is not None
+            or (getattr(args, "daily", False) and getattr(args, "verify_local", False))
+        ):
+            raise ValueError("--steps requires --usage without another action")
         current = workspace_snapshot(args.project)
         project = {"project": str(current.root), "root_identity": list(current.root_identity)}
         if args.task_action == "upgrade":
@@ -592,7 +625,8 @@ def add_task_command(commands, singleton):
         execute.set_defaults(task_action="execute", daily=name == "advance",
                              memory_action="retrieve", tag=[],
                              complete=None, review=None, interactive=None,
-                             register_check=None, verify_local=name == "execute", timeout=None)
+                             register_check=None, verify_local=name == "execute",
+                             timeout=None, steps=None)
         if name == "advance":
             operations.add_argument("--complete", action=singleton)
             operations.add_argument("--review", type=Path, action=singleton)
@@ -600,5 +634,6 @@ def add_task_command(commands, singleton):
             execute.add_argument("--interactive", choices=("start", "failed"), action=singleton)
             execute.add_argument("--register-check", action=singleton, metavar="CHECK")
             execute.add_argument("--timeout", type=parse_timeout, action=singleton, metavar="SECONDS")
+            execute.add_argument("--steps", action=singleton, metavar="START:END")
             execute.add_argument("--verify-local", action="store_true",
                                  help="Run approved checks using this host's permissions")

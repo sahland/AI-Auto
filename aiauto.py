@@ -365,6 +365,7 @@ def main():
     measurement = commands.add_parser("measure")
     measurement.add_argument("--file", type=Path)
     measurement.add_argument("--runtime", choices=RUNTIMES, default="codex")
+    measurement.add_argument("--steps", metavar="START:END")
 
     for operation in ("deploy", "rollback"):
         deployment = commands.add_parser(operation)
@@ -439,10 +440,20 @@ def main():
                     "reason": "Antigravity telemetry requires an explicit --file transcript path",
                 })
                 return 2
-            return local_command(
+            command = [
                 "-m", "adapters.antigravity.telemetry",
                 "--file", os.path.abspath(str(args.file.expanduser())),
-            )
+            ]
+            if args.steps is not None:
+                command.extend(["--steps", args.steps])
+            return local_command(*command)
+
+        if args.steps is not None:
+            emit({
+                "status": "BLOCKED",
+                "reason": "--steps is supported only with --runtime antigravity",
+            })
+            return 2
 
         command = ["-m", "adapters.codex.telemetry"]
 
