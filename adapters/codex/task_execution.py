@@ -1,5 +1,6 @@
 """Drive an approved task through existing Codex and deterministic components."""
 
+import copy
 import hashlib
 import os
 import pwd
@@ -14,7 +15,7 @@ from shlex import join
 from types import SimpleNamespace
 from uuid import uuid4
 
-from adapters.codex import execution, telemetry
+from adapters.codex import execution, interactive as interactive_telemetry, telemetry
 from core.context import memory
 from core.execution import task
 from core.execution.protocol import progress
@@ -58,7 +59,7 @@ class AttributionConflict(ValueError):
 
 
 def _valid_ag_claim(entry):
-    if not isinstance(entry, dict) or entry.keys() != {"task", "store", "attempt", "start_step", "end_step"}:
+    if not isinstance(entry, dict) or entry.keys() - {"observation_digest"} != {"task", "store", "attempt", "start_step", "end_step"}:
         return False
     store = entry["store"]
     start, end = entry["start_step"], entry["end_step"]
@@ -66,14 +67,16 @@ def _valid_ag_claim(entry):
         task.nonempty(entry["task"]) and task.nonempty(entry["attempt"])
         and isinstance(store, list) and len(store) == 2 and all(type(v) is int for v in store)
         and type(start) is int and type(end) is int and 0 <= start <= end
+        and ("observation_digest" not in entry or task.valid_state(entry["observation_digest"]))
     )
 
 
-def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, existing_usage=None):
+def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, existing_usage=None, *,
+                                  require_endpoints=False):
     from adapters.antigravity import telemetry as ag_telemetry
 
     start_step, end_step = ag_telemetry.parse_step_range(step_range)
-    data = ag_telemetry.analyze_scoped_file(path, start_step, end_step)
+    data = ag_telemetry.analyze_scoped_file(path, start_step, end_step, require_endpoints=require_endpoints)
     scoped = data["scoped"]
     conversation = data["conversation"]
     if scoped["status"] == "NO_DATA":
@@ -88,11 +91,22 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, e
             "Attempt already has attributed telemetry for a different transcript or step range"
         )
 
+    status = "scoped_inferred" if scoped["status"] == "MEASURED" else "incomplete"
+    scoped_summary = {
+        key: scoped[key]
+        for key in (
+            "status", "unique_steps", "duplicate_steps", "conflicting_steps",
+            "incomplete_steps", "malformed_records", "invalid_records", "models", "usage",
+        )
+    }
+    observation_digest = hashlib.sha256(memory.encode(scoped_summary)).hexdigest()
+
     claim_id = "ag-telemetry-" + conv_key
     lock, _ = shared
     location = Artifact(lock.path.parent / (claim_id + ".json"), lock.parent_fd, lock.excluded)
     claim_entry = {
         **owner, "attempt": attempt_id, "start_step": start_step, "end_step": end_step,
+        "observation_digest": observation_digest,
     }
     try:
         location.metadata()
@@ -114,6 +128,8 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, e
         )
         p_start, p_end = prior["start_step"], prior["end_step"]
         if same_owner and (p_start, p_end) == (start_step, end_step):
+            if prior.get("observation_digest", observation_digest) != observation_digest:
+                raise AttributionConflict("Transcript counters conflict with the existing claim")
             duplicate = True
             continue
         if same_owner:
@@ -125,20 +141,27 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, e
                 "Transcript step range overlaps an already attributed task or attempt"
             )
 
-    status = "scoped_inferred" if scoped["status"] == "MEASURED" else "incomplete"
-    scoped_summary = {
-        key: scoped[key]
-        for key in (
-            "status", "unique_steps", "duplicate_steps", "conflicting_steps",
-            "incomplete_steps", "malformed_records", "invalid_records", "models", "usage",
-        )
-    }
     if existing_usage is not None:
         if existing_usage["status"] != status or existing_usage["scoped"] != scoped_summary:
             raise AttributionConflict(
                 "Transcript counters in the attributed step range conflict with the recorded observation"
             )
         return existing_usage
+
+    # Publish the attempt binding first. A crash before task or conversation publication
+    # can be retried only against the same source, boundaries, and measured counters.
+    attempt_key = "ag-interactive-" + hashlib.sha256(memory.encode([owner, attempt_id])).hexdigest()
+    attempt_location = Artifact(lock.path.parent / (attempt_key + ".json"),
+                                lock.parent_fd, lock.excluded)
+    expected = {"id": attempt_key, "conversation": conv_key, "claim": claim_entry}
+    try:
+        with attempt_location.open() as stream:
+            prior_binding = read_json_object(stream)
+    except FileNotFoundError:
+        memory.save_record(shared, expected)
+    else:
+        if prior_binding != expected:
+            raise AttributionConflict("Attempt already has a different transcript observation")
 
     if not duplicate:
         memory.save_record(shared, {"id": claim_id, "claims": [*claims, claim_entry]})
@@ -174,6 +197,10 @@ def native_usage(native, current, shared, owner, *, rollout=None):
     if rollout is not None and observed.get("discovery") != "matched":
         raise ValueError("Rollout does not match the recorded native exec identity")
     if thread is not None:
+        try:
+            interactive_telemetry.require_no_claim(shared, "codex-interactive-", thread)
+        except ValueError as error:
+            raise AttributionConflict(str(error)) from error
         native["thread_id"] = thread
     if observed.get("discovery") != "matched":
         if "stream_usage" in observed:
@@ -182,9 +209,7 @@ def native_usage(native, current, shared, owner, *, rollout=None):
 
     # The checkout lock serializes claims across task records and stores.
     # Publish the claim first so an interrupted task checkpoint cannot free it.
-    key = "telemetry-" + hashlib.sha256(thread.encode("ascii")).hexdigest()
-    lock, _ = shared
-    location = Artifact(lock.path.parent / (key + ".json"), lock.parent_fd, lock.excluded)
+    key, location = interactive_telemetry.thread_claim(shared, "telemetry-", thread)
     claim = {**owner, "id": key, "attempt": native["id"], "session": observed["session_id"]}
     try:
         location.metadata()
@@ -390,9 +415,53 @@ def host_checkout(current, store):
         yield
 
 
+def pending_interactive_usage(state):
+    return [entry for entry in state.get("interactive_attempts", [])
+            if entry.get("codex_binding", {}).get("end")
+            and not any(key in entry for key in ("codex_usage", "usage"))]
+
+
+def refresh_interactive_usage(state, current, shared, owner):
+    changed = False
+    issues = {}
+    for entry in pending_interactive_usage(state):
+        try:
+            observation = interactive_telemetry.claim(entry["codex_binding"], entry["id"], current, shared, owner)
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+            issues[entry["id"]] = "unavailable_or_conflicting_rollout"
+            continue
+        if observation is None:
+            continue
+        entry["codex_usage"] = observation
+        changed = True
+    return changed, issues
+
+
+def collect_interactive_economics(state, current, store, fresh):
+    pending = pending_interactive_usage(state)
+    if not pending:
+        return {}
+    candidate = copy.deepcopy(state)
+    try:
+        with checkout_execution(current, existing=True) as (shared, _):
+            require_enrolled(shared, store)
+            owner = {"task": state["id"], "store": store_identity(store)}
+            changed, issues = refresh_interactive_usage(candidate, current, shared, owner)
+            if changed:
+                candidate["revision"] += 1
+                memory.save_record(store, candidate, fresh)
+                state.update(candidate)
+            return issues
+    except (OSError, ValueError, RuntimeError):
+        return {entry["id"]: "collection_unavailable" for entry in pending}
+
+
+
 def run_locked(args, state, current, project, contract, store, shared, pending):
     lock, stream = store
     root = current.root
+    boundary = None
+    interactive_issues = {}
 
     def fresh():
         if workspace_snapshot(root) != current:
@@ -433,6 +502,10 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                                          if key in visible})
             if active:
                 result["interactive_attempt"] = active["id"]
+            if boundary:
+                result["telemetry_boundary"] = boundary
+            if interactive_issues:
+                result["interactive_telemetry_issues"] = interactive_issues
             if handoff:
                 result["verification"] = handoff
             if state["next_action"] == "done":
@@ -533,6 +606,8 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                 raise ValueError("--steps applies only to interactive Antigravity attempts")
             target, key = native, "usage"
         elif interactive_match is not None:
+            if "codex_binding" in interactive_match:
+                raise AttributionConflict("Attempt is already bound to interactive Codex telemetry")
             if not getattr(args, "steps", None):
                 raise ValueError(
                     "Interactive Antigravity telemetry requires explicit --steps START:END boundaries"
@@ -563,7 +638,8 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
         return result, 0
 
     phase, decision, suggested, checks = assess()
-    if refresh_usage():
+    refreshed, interactive_issues = refresh_interactive_usage(state, current, shared, owner)
+    if refresh_usage() or refreshed:
         checkpoint()
 
     if suggested in ("reconcile_implementation", "resolve_blockers"):
@@ -592,9 +668,32 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             # Read-only retrieval precedes every state change in this invocation.
             context, _ = task.task_context(args, project)
 
+    def close_boundary(entry):
+        binding = entry.get("codex_binding")
+        if args.antigravity_usage:
+            try:
+                if binding is not None:
+                    raise AttributionConflict("Attempt is already bound to interactive Codex telemetry")
+                path, steps = args.antigravity_usage
+                entry["usage"] = interactive_antigravity_usage(
+                    path, steps, shared, owner, entry["id"], existing_usage=entry.get("usage"),
+                    require_endpoints=True
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                interactive_issues[entry["id"]] = "unavailable_or_conflicting_transcript"
+
+        if binding and interactive_telemetry.matches_session(binding):
+            binding["end"] = uuid4().hex
+            return binding["end"] + ":end"
+        return None
+
     if args.complete or args.review:
+        if args.antigravity_usage and not owns_interactive:
+            interactive_issues["attempt"] = "missing_interactive_attempt"
         task.update(SimpleNamespace(complete=args.complete, review=args.review, attempt=None),
                     state, current, contract, phase, owns_interactive=owns_interactive)
+        if owns_interactive and active["status"] == "INSPECTED":
+            boundary = close_boundary(active)
         state["next_action"] = assess()[2]
         checkpoint(operator=f"complete:{args.complete}" if args.complete else "review")
         if owns_interactive and active["status"] == "INSPECTED":
@@ -615,9 +714,14 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             attempt_id = uuid4().hex
             set_pending(shared, {**owner, "id": attempt_id, "kind": "interactive"})
             active = {"id": attempt_id, "status": "STARTED"}
+            binding = interactive_telemetry.discover(current)
+            if binding is not None:
+                active["codex_binding"] = binding
+                boundary = binding["start"] + ":start"
             state.setdefault("interactive_attempts", []).append(active)
         else:
             active["status"] = "FAILED"
+            boundary = close_boundary(active)
             active = None
         action = "inspect_implementation" if args.interactive == "start" else suggested
         state["next_action"] = action

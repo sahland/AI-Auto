@@ -80,10 +80,15 @@ def valid_interactive_usage(usage):
 
 
 def valid_interactive_attempts(state):
+    from adapters.codex.interactive import valid_binding, valid_observation
+
     return valid_records(state, "interactive_attempts", lambda item: (
-        item.keys() - {"usage"} == {"id", "status"} and nonempty(item["id"])
+        item.keys() - {"usage", "codex_binding", "codex_usage"} == {"id", "status"} and nonempty(item["id"])
         and item["status"] in ("STARTED", "FAILED", "INSPECTED", "INTERRUPTED")
         and ("usage" not in item or valid_interactive_usage(item["usage"]))
+        and ("codex_binding" not in item or valid_binding(item["codex_binding"]))
+        and ("codex_usage" not in item or ("usage" not in item
+             and item.get("codex_binding", {}).get("end") and valid_observation(item["codex_usage"])))
     ))
 
 
@@ -429,10 +434,17 @@ def run(args, current, project, store):
         return result, code
 
     if action == "economics":
+        from adapters.codex.task_execution import collect_interactive_economics
+
+        issues = collect_interactive_economics(state, current, store, fresh)
         decision, _, checks = assess(state, current, contract, phase)
         result = economics.report(state, decision, checks, current, contract, original_id)
+        if issues:
+            result["interactive_telemetry_issues"] = issues
         if args.compact:
             result = economics.compact(result)
+            if issues:
+                result["interactive_telemetry_issues"] = issues
         else:
             result["history"] = history_references(state)
         fresh()
@@ -495,6 +507,11 @@ def summary(state, decision, checks):
         "recovery_of", "checkpoints", "memory_retrievals", "interactive_attempts",
     }
     visible = {key: state[key] for key in public_fields if key in state}
+    if "interactive_attempts" in visible:
+        visible["interactive_attempts"] = [
+            {key: value for key, value in attempt.items() if key != "codex_binding"}
+            for attempt in visible["interactive_attempts"]
+        ]
     if "execution" in state:
         native = state["execution"]
         visible["execution"] = {key: native[key] for key in (
@@ -538,6 +555,10 @@ def task_command(args):
             or args.complete not in (None, "IMPLEMENT", "EXECUTE")
         ):
             raise ValueError("--verify-local combines only with --complete IMPLEMENT|EXECUTE")
+        if getattr(args, "antigravity_usage", None) is not None and (
+            args.complete not in ("IMPLEMENT", "EXECUTE") and interactive != "failed"
+        ):
+            raise ValueError("--antigravity-usage requires closing an interactive attempt")
         if getattr(args, "steps", None) is not None and (
             not getattr(args, "usage", None)
             or getattr(args, "complete", None) is not None
@@ -629,7 +650,7 @@ def add_task_command(commands, singleton):
                              memory_action="retrieve", tag=[],
                              complete=None, review=None, interactive=None,
                              register_check=None, verify_local=name == "execute",
-                             timeout=None, steps=None)
+                             timeout=None, steps=None, antigravity_usage=None)
         if name == "advance":
             operations.add_argument("--complete", action=singleton)
             operations.add_argument("--review", type=Path, action=singleton)
@@ -638,5 +659,7 @@ def add_task_command(commands, singleton):
             execute.add_argument("--register-check", action=singleton, metavar="CHECK")
             execute.add_argument("--timeout", type=parse_timeout, action=singleton, metavar="SECONDS")
             execute.add_argument("--steps", action=singleton, metavar="START:END")
+            execute.add_argument("--antigravity-usage", nargs=2, action=singleton,
+                                 metavar=("TRANSCRIPT", "START:END"))
             execute.add_argument("--verify-local", action="store_true",
                                  help="Run approved checks using this host's permissions")

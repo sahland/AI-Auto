@@ -305,12 +305,27 @@ def analyze_file(path, *, step_range=None):
     return analyze(io.BytesIO(data), step_range=step_range)
 
 
-def analyze_scoped_file(path, start_step, end_step):
+def analyze_scoped_file(path, start_step, end_step, *, require_endpoints=False):
     if not (_nonneg_int(start_step) and _nonneg_int(end_step) and start_step <= end_step):
         raise ValueError("Invalid step range")
     data, _ = _read_transcript_bytes(path)
     conversation = analyze(io.BytesIO(data))
     scoped = analyze(io.BytesIO(data), step_range=(start_step, end_step))
+    if require_endpoints:
+        missing = {start_step, end_step}
+        for raw in io.BytesIO(data):
+            if not raw.endswith(b"\n"):
+                break
+            try:
+                index = _json_record(raw).get("step_index")
+            except (ValueError, UnicodeError):
+                continue
+            if _nonneg_int(index):
+                missing.discard(index)
+            if not missing:
+                break
+        if missing or scoped.status != "MEASURED":
+            raise ValueError("Transcript has not published the complete scoped observation")
     conv_key = _conversation_identity(data)
     return {
         "conversation_key": conv_key,

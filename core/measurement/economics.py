@@ -88,6 +88,21 @@ def duration_status(attempts):
 
 
 def interactive_observation(entry):
+    codex = entry.get("codex_usage")
+    if codex:
+        tokens = codex["tokens"]
+        return {
+            "tokens": tokens, "usage_status": codex["status"],
+            "attribution": codex["attribution"], "counter_semantics": codex["counter_semantics"],
+            "reconciliation": codex["reconciliation"], "responses": codex["responses"],
+            "cumulative_delta": codex["cumulative_delta"], "interval": codex["interval"],
+            "uncached_input_tokens": tokens["input_tokens"] - tokens["cached_input_tokens"] if tokens else None,
+            "cache_hit_ratio": tokens["cached_input_tokens"] / tokens["input_tokens"]
+            if tokens and tokens["input_tokens"] else None,
+            "observed_model": None,
+        }
+    if entry.get("codex_binding", {}).get("end"):
+        return observed_usage({}) | {"usage_status": "pending", "attribution": "lifecycle_scoped"}
     raw = entry.get("usage")
     if not raw:
         return observed_usage({})
@@ -176,6 +191,13 @@ def compact(report):
             native_usage = {key: attempt[key] for key in (
                 "usage_status", "tokens", "duration_seconds", "requested_model", "observed_model",
             )}
+        elif mode == "interactive" and attempt.get("attribution") == "lifecycle_scoped":
+            scoped_interactive.append({
+                key: attempt[key] for key in (
+                    "id", "usage_status", "attribution", "counter_semantics", "reconciliation",
+                    "responses", "tokens", "uncached_input_tokens",
+                ) if key in attempt
+            })
         elif mode == "interactive" and attempt.get("attribution") == "operator_scoped":
             scoped_interactive.append({
                 key: attempt[key] for key in (
@@ -198,4 +220,8 @@ def compact(report):
     }
     if scoped_interactive:
         result["scoped_interactive_usage"] = scoped_interactive
+        if all(x["usage_status"] == "measured" for x in scoped_interactive) and (
+            len(scoped_interactive) == sum(implementations.get("interactive", {}).values())
+        ):
+            result["interactive_usage"] = "measured"
     return result
