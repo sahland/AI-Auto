@@ -29,6 +29,7 @@ EXECUTION_STATUSES = {
     "INTERRUPTED", "ERROR", "RECONCILED",
 }
 UNCERTAIN = {"STARTED", "INTERRUPTED", "ERROR"}
+ARCHIVED_RECEIPT_REASON = "Recorded from bound verification receipt"
 EXECUTION_FIELDS = {"id", "directory", "status", "exit_code", "usage"}
 OPTIONAL_FIELDS = {"execution", "review_usage", "recovery_of", "checkpoints",
                    "memory_retrievals", "interactive_attempts"}
@@ -296,7 +297,7 @@ def archive_attempt(entry, current, contract):
     entry["duration_seconds"] = observed["duration_seconds"]
     entry["result"] = {
         "status": observed["status"], "exit_code": observed["exit_code"],
-        "reason": "Recorded from bound verification receipt",
+        "reason": ARCHIVED_RECEIPT_REASON,
     }
     return True
 
@@ -533,6 +534,21 @@ def default_store():
 
 def task_command(args):
     try:
+        if getattr(args, "drive", False):
+            if args.allow_inference or args.native_home or args.timeout is not None:
+                raise ValueError("--drive uses explicit --check-budget values and permits no native inference")
+        elif getattr(args, "check_budget", None):
+            raise ValueError("--check-budget requires --drive")
+        if getattr(args, "check_budget", None):
+            approved = {}
+            for check, raw in args.check_budget:
+                if check in approved:
+                    raise ValueError("A check budget must be specified once")
+                timeout = parse_timeout(raw)
+                if not valid_timeout(timeout):
+                    raise ValueError("A check budget must be positive and finite")
+                approved[check] = timeout
+            args.check_budget = approved
         if getattr(args, "timeout", None) is not None and (
             not valid_timeout(args.timeout) or bool(args.register_check) == args.verify_local
             or args.allow_inference or args.reconcile or args.usage
@@ -653,8 +669,12 @@ def add_task_command(commands, singleton):
                              memory_action="retrieve", tag=[],
                              complete=None, review=None, interactive=None,
                              register_check=None, verify_local=name == "execute",
-                             timeout=None, steps=None, antigravity_usage=None)
+                             timeout=None, steps=None, antigravity_usage=None, drive=False, check_budget=None)
         if name == "advance":
+            execute.add_argument("--drive", action="store_true",
+                                 help="Advance to the next safe task boundary with a compact result")
+            execute.add_argument("--check-budget", nargs=2, action="append", metavar=("CHECK", "SECONDS"),
+                                 help="Use an already approved budget for this exact contract check")
             operations.add_argument("--complete", action=singleton)
             operations.add_argument("--review", type=Path, action=singleton)
             # Combinable with a preceding operator phase; validated in task_command.

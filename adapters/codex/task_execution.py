@@ -9,7 +9,7 @@ import signal
 import sys
 import time
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from shlex import join
 from types import SimpleNamespace
@@ -462,6 +462,11 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     root = current.root
     boundary = None
     interactive_issues = {}
+    budgets = args.check_budget or {}
+    if set(budgets) - contract.checks.keys():
+        raise ValueError("Every check budget must name an exact approved contract check")
+    if args.drive and args.register_check and set(budgets) != {args.register_check}:
+        raise ValueError("Explicit driven registration requires the approved budget for that check only")
 
     def fresh():
         if workspace_snapshot(root) != current:
@@ -479,8 +484,8 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
         phase = progress(contract.selected_route, tuple(state["completed"]))
         return phase, *task.assess(state, current, contract, phase)
 
-    def report(action=None, *, finish=False, handoff=None, changed=False):
-        _, decision, suggested, checks = assess()
+    def report(action=None, *, finish=False, handoff=None, changed=False, authorization=None, reason=None):
+        phase, decision, suggested, checks = assess()
         state["next_action"] = action or suggested
         if finish and (changed or state["last_decision"] != decision):
             state["last_decision"] = decision
@@ -493,7 +498,21 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
         code = task.OUTCOMES[decision["outcome"]] if finish else 2
         if args.daily:
             result = {key: state[key] for key in ("task_id", "revision", "next_action")}
-            result.update(outcome=decision["outcome"], checks=checks, history=task.history_references(state))
+            result["outcome"] = decision["outcome"]
+            if args.drive:
+                result["phase"] = phase.next_phase
+                result["stop_reason"] = reason or ("accepted" if state["next_action"] == "done"
+                                                   else state["next_action"])
+                problems = {check: status for check, status in checks.items()
+                            if status not in ("PASS", "unregistered")}
+                if handoff:
+                    problems.pop(handoff["check_id"], None)
+                if problems:
+                    result["verification_issues"] = problems
+                if authorization:
+                    result["authorization"] = authorization
+            else:
+                result.update(checks=checks, history=task.history_references(state))
             if native:
                 result["native"] = {key: native[key] for key in ("id", "status")}
                 visible = public_usage(native["usage"])
@@ -736,6 +755,13 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             result["context"] = context
         return result, code
 
+    def handoff(check, timeout):
+        entry, log = register_check(state, current, contract, phase, lock, check, timeout, bind_workspace=True)
+        checkpoint(operator="register-check")
+        approved = {"kind": "exact_host_command", "check_id": check} if args.drive else None
+        return report("run_registered_check", handoff=verification_handoff(root, state, contract, entry, log, lock),
+                      authorization=approved)
+
     if args.register_check:
         if phase.next_phase not in ("VERIFY", "REVIEW") and "VERIFY" not in phase.completed:
             raise ValueError("Check registration requires the verification phase")
@@ -743,9 +769,24 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
             raise ValueError("The approved check already has current passing evidence")
         if args.register_check not in checks:
             raise ValueError("Expected an approved check identifier")
-        entry, log = register_check(state, current, contract, phase, lock, args.register_check, args.timeout, host=True)
-        checkpoint(operator="register-check")
-        return report("run_registered_check", handoff=verification_handoff(root, state, contract, entry, log, lock))
+        if args.drive:
+            check = args.register_check
+            first = next(name for name, status in checks.items() if status != "PASS")
+            if check != first or any(status not in ("PASS", "unregistered") for name, status in checks.items()
+                                     if name != check):
+                return report("resolve_verification", reason="earlier_or_conflicting_verification")
+            previous = next((entry for entry in reversed(state["attempts"]) if entry["check_id"] == check), None)
+            if previous is not None:
+                recorded = previous.get("result", {})
+                local_terminal = (
+                    recorded.get("status") in ("PASS", "FAIL", "TIMEOUT", "INCOMPLETE")
+                    and recorded.get("reason") != task.ARCHIVED_RECEIPT_REASON
+                )
+                verified_terminal = checks[check] in ("check_failed", "check_timed_out", "check_incomplete")
+                if not (local_terminal or verified_terminal):
+                    return report("resolve_verification", reason="previous_attempt_not_confirmed_terminal")
+            return handoff(check, budgets[check])
+        return handoff(args.register_check, args.timeout)
 
     if interactive_started:
         if args.allow_inference:
@@ -822,65 +863,117 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     recorded_external = [task.archive_attempt(entry, current, contract) for entry in state["attempts"]]
     if any(recorded_external):
         checkpoint()
-    if any(status not in ("PASS", "unregistered") for status in checks.values()):
+        if args.drive:
+            phase, decision, suggested, checks = assess()
+    problems = {check: status for check, status in checks.items() if status not in ("PASS", "unregistered")}
+    if problems:
+        if args.drive and len(problems) == 1 and next(iter(problems.values())) == "missing_receipt":
+            check = next(iter(problems))
+            try:
+                unused_host_attempt(state, current, lock, check, None)
+            except (OSError, ValueError, RuntimeError):
+                pass
+            else:
+                return report("recover_registered_check", reason="unused_handoff",
+                              authorization={"kind": "confirm_no_execution_then_authorize_exact_host_command",
+                                             "check_id": check})
         return report("resolve_verification", finish=True)
-    if not args.verify_local and "unregistered" in checks.values():
+    remaining = [check for check, status in checks.items() if status == "unregistered"]
+    if args.drive and remaining:
+        needed = remaining if args.verify_local else remaining[:1]
+        missing = [check for check in needed if check not in budgets]
+        if missing:
+            return report("authorize_verification", reason="missing_check_budgets",
+                          authorization={"kind": "approved_verification_budgets", "missing_budgets": missing})
+        if not args.verify_local:
+            return handoff(needed[0], budgets[needed[0]])
+    elif not args.verify_local and remaining:
         return report("verify_locally")
-    record_host_authorization = args.daily
-    for check, argv in contract.checks.items():
-        if checks[check] == "PASS":
-            continue
-        entry, log = register_check(state, current, contract, phase, lock, check, args.timeout)
-        entry["result"] = {"status": "STARTED", "exit_code": None,
-                           "reason": "Registered before execution"}
-        checkpoint(operator="verify_local" if record_host_authorization else None)
-        record_host_authorization = False
-        receipt = entry["receipt"]
-        started = time.monotonic()
-        cancellation = Cancellation()
-        try:
-            with signals(cancellation.request):
-                result = collect(
-                    root, check, argv, log, entry["timeout_seconds"],
-                    receipt_path=receipt,
-                    contract_path=state["contract"], attempt_id=entry["attempt_id"],
-                    cancellation=cancellation,
-                )
-            entry["duration_seconds"] = result.elapsed_seconds
-            entry["result"] = {
-                "status": result.evidence.status if result.evidence else (
-                    "TIMEOUT" if result.status == "TIMEOUT" else "INCOMPLETE"
-                ),
-                "exit_code": result.exit_code, "reason": result.reason,
-            }
-        except (CheckCancelled, KeyboardInterrupt):
-            entry["result"] = {"status": "INTERRUPTED", "exit_code": None,
-                               "reason": "Verification interrupted"}
-        except (OSError, ValueError, RuntimeError) as error:
-            entry["result"] = {"status": "ERROR", "exit_code": None,
-                               "reason": type(error).__name__}
-        entry.setdefault("duration_seconds", time.monotonic() - started)
-        checkpoint(check_state=False)
-        current = workspace_snapshot(root)
-        phase, decision, suggested, checks = assess()
-        if checks[check] != "PASS":
-            return report("resolve_verification", finish=True)
+    interrupted = False
+    cancellation = None
 
-    # Verification is backed by current receipts, and review by the existing gate.
-    changed = suggested in ("complete:VERIFY", "complete:REVIEW")
-    while suggested in ("complete:VERIFY", "complete:REVIEW"):
-        state["completed"].append(phase.next_phase)
-        phase, decision, suggested, checks = assess()
-    return report(finish=True, changed=changed)
+    def request_stop(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+        if cancellation is not None:
+            cancellation.request(signum, frame)
+
+    # Each receipt has its own publication boundary. A batch must also remember a
+    # signal delivered during or after one check's committed receipt publication.
+    with signals(request_stop) if args.drive else nullcontext():
+        record_host_authorization = args.daily
+        for check, argv in contract.checks.items():
+            if interrupted:
+                return report("resume_verification", reason="verification_interrupted")
+            if checks[check] == "PASS":
+                continue
+            cancellation = Cancellation()
+            if interrupted:
+                return report("resume_verification", reason="verification_interrupted")
+            timeout = budgets[check] if args.drive else args.timeout
+            entry, log = register_check(state, current, contract, phase, lock, check, timeout,
+                                        bind_workspace=args.drive)
+            entry["result"] = {"status": "STARTED", "exit_code": None,
+                               "reason": "Registered before execution"}
+            checkpoint(operator="verify_local" if record_host_authorization else None)
+            record_host_authorization = False
+            receipt = entry["receipt"]
+            started = time.monotonic()
+            try:
+                with nullcontext() if args.drive else signals(cancellation.request):
+                    result = collect(
+                        root, check, argv, log, entry["timeout_seconds"],
+                        receipt_path=receipt,
+                        contract_path=state["contract"], attempt_id=entry["attempt_id"],
+                        cancellation=cancellation, expected_state=entry.get("registration_state"),
+                    )
+                entry["duration_seconds"] = result.elapsed_seconds
+                entry["result"] = {
+                    "status": result.evidence.status if result.evidence else (
+                        "TIMEOUT" if result.status == "TIMEOUT" else "INCOMPLETE"
+                    ),
+                    "exit_code": result.exit_code, "reason": result.reason,
+                }
+            except (CheckCancelled, KeyboardInterrupt):
+                entry["result"] = {"status": "INTERRUPTED", "exit_code": None,
+                                   "reason": "Verification interrupted"}
+            except (OSError, ValueError, RuntimeError) as error:
+                entry["result"] = {"status": "ERROR", "exit_code": None,
+                                   "reason": type(error).__name__}
+            entry.setdefault("duration_seconds", time.monotonic() - started)
+            checkpoint(check_state=False)
+            observed = workspace_snapshot(root)
+            if args.drive and observed != current:
+                current = observed
+                return report("reinspect_workspace", finish=True, reason="workspace_changed")
+            current = observed
+            phase, decision, suggested, checks = assess()
+            if interrupted:
+                action = "resume_verification" if checks[check] == "PASS" else "resolve_verification"
+                return report(action, reason="verification_interrupted")
+            if checks[check] != "PASS" or (args.drive and any(
+                status not in ("PASS", "unregistered") for status in checks.values()
+            )):
+                return report("resolve_verification", finish=True)
+
+        if interrupted:
+            return report("resume_verification", reason="verification_interrupted")
+
+        # Verification is backed by current receipts, and review by the existing gate.
+        changed = suggested in ("complete:VERIFY", "complete:REVIEW")
+        while suggested in ("complete:VERIFY", "complete:REVIEW"):
+            state["completed"].append(phase.next_phase)
+            phase, decision, suggested, checks = assess()
+        return report(finish=True, changed=changed)
 
 
-def register_check(state, current, contract, phase, lock, check, timeout_seconds, *, host=False):
+def register_check(state, current, contract, phase, lock, check, timeout_seconds, *, bind_workspace=False):
     folder = lock.path.parent / ("check-" + uuid4().hex)
     with directory(folder, current.root_identity, create=True):
         pass
     entry = task.register_attempt(state, current, contract, phase, check, folder / "receipt.json",
                                   timeout_seconds=DEFAULT_TIMEOUT if timeout_seconds is None else timeout_seconds,
-                                  registration_state=current.state_id if host else None)
+                                  registration_state=current.state_id if bind_workspace else None)
     log = folder / "check.log"
     state["history"].append(str(log))
     state["next_action"] = "resolve_verification"
