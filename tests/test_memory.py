@@ -127,7 +127,7 @@ class MemoryTests(unittest.TestCase):
 
     def test_matching_scope_order_and_complete_byte_budget(self):
         self.approve("z", self.candidate("z"))
-        self.approve("a", self.candidate("a"))
+        self.approve("a", self.candidate("a", "--statement", "API responses keep a verified contract."))
         (self.project / "AGENTS.md").write_text("Global mandatory — café\n")
         (self.project / "src/AGENTS.md").write_text("Module mandatory\n")
         full, raw = self.retrieve("--tag", "API")

@@ -306,11 +306,17 @@ def historical_tasks(store, current, previous):
 
 def memory_observations(store, current, previous, store_path, selected):
     observations = []
-    for record in memory.read_records(store, binding(previous)).values():
+    records = memory.read_records(store, binding(previous))
+    retired = memory.superseded_ids(records)
+    for record in records.values():
         entry = {"id": record["id"], "status": record["status"], "record_digest": digest(record)}
+        if record["id"] in retired:
+            entry["superseded"] = True
         if selected == record["id"]:
             entry["recovery"] = "requires_previously_approved_record"
-            if record["status"] == "approved":
+            if record["id"] in retired:
+                entry["recovery"] = "superseded_record"
+            elif record["status"] == "approved":
                 try:
                     memory.validated_scope(binding(current), record["scope"])
                     memory.revalidate_sources(binding(current), (record,))

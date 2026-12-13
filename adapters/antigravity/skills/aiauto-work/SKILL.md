@@ -17,3 +17,5 @@ Shorthand: `task ...` = `python3 -m aiauto task --project P --id ID [--store S] 
 6. **Finish.** When `next_action` is `done`, the same output contains compact `economics`; report the gate outcome, evidence, and the recorded scoped usage or unknown status. Critical routes stop at `obtain_independent_review`: register a distinct reviewer's record with `task advance --drive --review FILE`.
 
 Recovery: after an ambiguous or interrupted command, run `task status`; recover an unused host command with `task status --show-handoff CHECK` only after confirming nothing is in flight. `missing_receipt` means the registered check has not published a receipt. Close a failed implementation with `task advance --interactive failed`. Commit, push, and deploy only with separate authorization.
+
+If the task establishes a reusable, source-backed fact, optionally attach one bounded `--propose-knowledge FILE` to the acceptance-producing `advance --drive` call. Keep the proposal file outside the project. Exclude secrets, transcripts and temporary details. See `docs/A10.1-KNOWLEDGE-LIFECYCLE.md`. Approval is a separate operator decision that can wait.

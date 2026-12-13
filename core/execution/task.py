@@ -354,8 +354,12 @@ def record_retrieval(state, context):
     })
 
 
+def memory_store_path(args):
+    return args.memory_store or Path.home() / ".local/state/aiauto/memory"
+
+
 def task_context(args, project):
-    path = args.memory_store or Path.home() / ".local/state/aiauto/memory"
+    path = memory_store_path(args)
     with ExitStack() as stack:
         try:
             store = stack.enter_context(memory.store_directory(path, project, create=False, nonblocking=True))
@@ -534,6 +538,8 @@ def default_store():
 
 def task_command(args):
     try:
+        if getattr(args, "propose_knowledge", None) is not None and not args.drive:
+            raise ValueError("--propose-knowledge requires --drive")
         if getattr(args, "drive", False):
             if args.allow_inference or args.native_home or args.timeout is not None:
                 raise ValueError("--drive uses explicit --check-budget values and permits no native inference")
@@ -662,17 +668,20 @@ def add_task_command(commands, singleton):
         execute.add_argument("--memory-store", type=Path, action=singleton)
         execute.add_argument("--scope", default=".")
         execute.add_argument("--term", action="append", default=[])
+        execute.add_argument("--tag", action="append", default=[])
         execute.add_argument("--instruction", action="append", default=[])
         execute.add_argument("--known-instruction", action="append", default=[], metavar="PATH=SHA256")
         execute.add_argument("--budget", type=int, default=4096)
         execute.set_defaults(task_action="execute", daily=name == "advance",
-                             memory_action="retrieve", tag=[],
+                             memory_action="retrieve", propose_knowledge=None,
                              complete=None, review=None, interactive=None,
                              register_check=None, verify_local=name == "execute",
                              timeout=None, steps=None, antigravity_usage=None, drive=False, check_budget=None)
         if name == "advance":
             execute.add_argument("--drive", action="store_true",
                                  help="Advance to the next safe task boundary with a compact result")
+            execute.add_argument("--propose-knowledge", type=Path, action=singleton, metavar="FILE",
+                                 help="Publish one optional candidate after current task acceptance")
             execute.add_argument("--check-budget", nargs=2, action="append", metavar=("CHECK", "SECONDS"),
                                  help="Use an already approved budget for this exact contract check")
             operations.add_argument("--complete", action=singleton)

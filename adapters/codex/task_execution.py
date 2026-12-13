@@ -6,6 +6,7 @@ import os
 import pwd
 import re
 import signal
+import subprocess
 import sys
 import time
 
@@ -533,6 +534,19 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                     state, decision, checks, current, contract,
                     state.get("recovery_of", state["task_id"]),
                 ))
+            if args.propose_knowledge is not None:
+                if state["next_action"] != "done" or state["last_decision"] != decision:
+                    result["knowledge"] = {"status": "deferred_until_acceptance"}
+                else:
+                    try:
+                        result["knowledge"] = memory.propose_task_knowledge(
+                            args.propose_knowledge, task.memory_store_path(args), current, project,
+                            {"task_id": contract.task_id, "contract_digest": contract.digest,
+                             "accepted_state": decision["state_id"], "acceptance_revision": state["revision"],
+                             "task_record_sha256": hashlib.sha256(memory.encode(state)).hexdigest()}, fresh,
+                        )
+                    except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+                        result["knowledge"] = {"status": "proposal_failed", "reason": str(error)[:200]}
             return result, code
         return task.summary(state, decision, checks), code
 
@@ -681,7 +695,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     if args.interactive == "start":
         if active is not None or target.next_phase not in ("IMPLEMENT", "EXECUTE"):
             raise ValueError("Interactive checkpoint must match the current implementation attempt")
-        if args.term or args.instruction:
+        if args.term or args.tag or args.instruction:
             if args.budget <= 0:
                 raise ValueError("Context budget must be positive")
             # Read-only retrieval precedes every state change in this invocation.

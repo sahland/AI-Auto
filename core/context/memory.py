@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -33,7 +34,10 @@ CATEGORY_PRIORITY = {
 RECORD_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 FIELDS = {"schema_version", "project", "root_identity", "id", "category",
           "statement", "scope", "tags", "sources"}
-STATES = {"candidate", "approved", "stale"}
+STATES = {"candidate", "approved", "stale", "rejected"}
+MAX_PROPOSAL_BYTES = 4096
+MAX_PROPOSAL_LINKS = 8
+MAX_WARNING_IDS = 5
 
 
 def encode(data):
@@ -55,12 +59,37 @@ def relative(value, *, scope=False):
 
 
 def candidate_digest(record):
-    return hashlib.sha256(encode({key: record[key] for key in FIELDS})).hexdigest()
+    fields = FIELDS | ({"proposal"} if "proposal" in record else set())
+    return hashlib.sha256(encode({key: record[key] for key in fields})).hexdigest()
+
+
+def valid_target(target):
+    return (isinstance(target, dict) and target.keys() == {"id", "candidate_sha256"}
+            and isinstance(target["id"], str) and RECORD_ID.fullmatch(target["id"])
+            and valid_state(target["candidate_sha256"]))
+
+
+def validate_provenance(record):
+    if "proposal" not in record:
+        return
+    proposal = record["proposal"]
+    required = {"task_id", "contract_digest", "accepted_state", "acceptance_revision", "task_record_sha256"}
+    if (not isinstance(proposal, dict) or not required <= proposal.keys() <= required | {"supersedes"}
+            or not concise(proposal["task_id"], 256)
+            or not valid_state(proposal["contract_digest"]) or not valid_state(proposal["accepted_state"])
+            or not valid_state(proposal["task_record_sha256"])
+            or type(proposal["acceptance_revision"]) is not int or proposal["acceptance_revision"] < 1
+            or ("supersedes" in proposal and (
+                not valid_target(proposal["supersedes"]) or proposal["supersedes"]["id"] == record["id"]
+            ))
+            or len(record["statement"].encode("utf-8")) > 512
+            or len(record["sources"]) > MAX_PROPOSAL_LINKS or len(record["tags"]) > MAX_PROPOSAL_LINKS):
+        raise ValueError("Invalid task knowledge provenance or candidate bounds")
 
 
 def validate_record(record, record_id, project):
     if (
-        record.keys() != FIELDS | {"status", "candidate_sha256", "approval", "evidence_ref"}
+        record.keys() - {"proposal"} != FIELDS | {"status", "candidate_sha256", "approval", "evidence_ref"}
         or type(record["schema_version"]) is not int or record["schema_version"] != 1
         or record["project"] != project["project"]
         or not isinstance(record["root_identity"], list)
@@ -87,13 +116,15 @@ def validate_record(record, record_id, project):
     if paths != sorted(set(paths)) or record["candidate_sha256"] != candidate_digest(record):
         raise ValueError("Invalid candidate digest or source list")
 
+    validate_provenance(record)
+
     approval = record["approval"]
     evidence = record["evidence_ref"]
     if approval is None:
         if record["status"] == "approved" or evidence is not None:
             raise ValueError("Missing explicit approval")
     elif (
-        record["status"] == "candidate"
+        record["status"] in ("candidate", "rejected")
         or not isinstance(approval, dict)
         or approval.keys() != {"approved_by", "approved_at", "candidate_sha256"}
         or not concise(approval["approved_by"])
@@ -271,7 +302,7 @@ def create_candidate(args, project):
 def refresh(records, store, project):
     digests = {}
     for record in records.values():
-        if record["status"] == "stale":
+        if record["status"] in ("stale", "rejected"):
             continue
         for source in record["sources"]:
             name = source["path"]
@@ -287,6 +318,125 @@ def refresh(records, store, project):
                 save_record(store, record)
                 break
 
+
+def supersession_target(record, records):
+    link = record.get("proposal", {}).get("supersedes")
+    if link is None:
+        return None
+    target = records.get(link["id"])
+    if (target is None or target["candidate_sha256"] != link["candidate_sha256"]
+            or target["approval"] is None or (target["scope"], target["category"])
+            != (record["scope"], record["category"])):
+        raise ValueError("Supersession requires an exact previously approved record of the same scope and category")
+    return target["id"]
+
+
+def superseded_ids(records):
+    successors = {}
+    for record in records.values():
+        if record["approval"] is None:
+            continue
+        target_id = supersession_target(record, records)
+        if target_id is not None:
+            if target_id in successors:
+                raise ValueError("Conflicting approved supersessions")
+            successors[target_id] = record["id"]
+
+    visited = set()
+    for start in successors:
+        trail = set()
+        current = start
+        while current in successors and current not in visited:
+            if current in trail:
+                raise ValueError("Cyclic knowledge supersession")
+            trail.add(current)
+            current = successors[current]
+        visited.update(trail)
+    return set(successors)
+
+
+def fact(record):
+    return (record["category"], record["scope"], record["statement"],
+            tuple(record["tags"]), tuple((item["path"], item["sha256"]) for item in record["sources"]))
+
+
+def matches_and_conflicts(record, records, retired):
+    signature = fact(record)
+    duplicate = []
+    possible_conflict = []
+    sources = [item["path"] for item in record["sources"]]
+    for other in records.values():
+        if other["id"] == record["id"]:
+            continue
+        if fact(other) == signature:
+            duplicate.append(other["id"])
+        elif (other["status"] in ("candidate", "approved") and other["id"] not in retired
+              and (other["category"], other["scope"]) == signature[:2]
+              and other["statement"] != signature[2]
+              and (set(record["tags"]) & set(other["tags"])
+                   or sources == [item["path"] for item in other["sources"]])):
+            possible_conflict.append(other["id"])
+    return sorted(duplicate), sorted(possible_conflict)
+
+
+def read_proposal(path, current):
+    with artifact(path, current.root_identity) as location, location.open() as stream:
+        before = stamp(location.verify(stream))
+        data = stream.read(MAX_PROPOSAL_BYTES + 1)
+        if len(data) > MAX_PROPOSAL_BYTES or stamp(location.verify(stream)) != before:
+            raise ValueError("Knowledge proposal exceeds its limit or changed during reading")
+    request = read_json_object(io.BytesIO(data))
+    required = {"id", "category", "scope", "statement", "sources"}
+    if (not required <= request.keys() <= required | {"tags", "supersedes"}
+            or not isinstance(request["id"], str) or not RECORD_ID.fullmatch(request["id"])
+            or request["category"] not in CATEGORIES
+            or not concise(request["statement"]) or len(request["statement"].encode("utf-8")) > 512
+            or not isinstance(request["sources"], list) or not 1 <= len(request["sources"]) <= MAX_PROPOSAL_LINKS
+            or not isinstance(request.get("tags", []), list) or len(request.get("tags", [])) > MAX_PROPOSAL_LINKS
+            or not all(concise(tag, 64) for tag in request.get("tags", []))
+            or ("supersedes" in request and not valid_target(request["supersedes"]))):
+        raise ValueError("Invalid bounded knowledge proposal")
+    relative(request["scope"], scope=True)
+    for source in request["sources"]:
+        relative(source)
+    return request
+
+
+def propose_task_knowledge(path, store_path, current, project, provenance, fresh):
+    request = read_proposal(path, current)
+    record = create_candidate(SimpleNamespace(
+        id=request["id"], category=request["category"], scope=request["scope"],
+        statement=request["statement"], source=request["sources"], tag=request.get("tags", []),
+    ), project)
+    record["proposal"] = provenance | ({"supersedes": request["supersedes"]} if "supersedes" in request else {})
+    record["candidate_sha256"] = candidate_digest(record)
+    validate_record(record, record["id"], project)
+    with store_directory(store_path, project, create=True, nonblocking=True) as store:
+        records = read_records(store, project)
+        retired = superseded_ids(records)
+        existing = records.get(record["id"])
+        if existing is not None:
+            if (fact(existing) != fact(record) or existing.get("proposal", {}).get("supersedes")
+                    != record["proposal"].get("supersedes")):
+                raise ValueError("Knowledge ID is already bound to different content or supersession")
+            duplicates, conflicts = [existing["id"]], []
+        else:
+            duplicates, conflicts = matches_and_conflicts(record, records, retired)
+        if duplicates:
+            prior = records[duplicates[0]]
+            return {"status": "duplicate", "id": prior["id"], "existing_status": prior["status"],
+                    "candidate_sha256": prior["candidate_sha256"], "superseded": prior["id"] in retired}
+        if supersession_target(record, records) in retired:
+            raise ValueError("The exact knowledge record is already superseded")
+
+        def verify():
+            fresh()
+            validated_scope(project, record["scope"])
+            revalidate_sources(project, (record,))
+
+        save_record(store, record, verify)
+        return {"status": "candidate", "id": record["id"], "candidate_sha256": record["candidate_sha256"],
+                "possible_conflicts": conflicts[:MAX_WARNING_IDS], "conflict_count": len(conflicts)}
 
 def words(text):
     return set(re.findall(r"[^\W_]+", text.casefold()))
@@ -373,25 +523,36 @@ def bounded_context(args, project, records):
 
     ranked = []
     relevant = []
+    stale = 0
+    retired = superseded_ids(records)
     for record in records.values():
-        if record["status"] != "approved" or not tags <= set(record["tags"]):
-            continue
-        record_scope = validated_scope(project, record["scope"])
-        if not scope.is_relative_to(record_scope):
+        if (record["id"] in retired or record["approval"] is None
+                or not tags <= set(record["tags"]) or not scope.is_relative_to(Path(record["scope"]))):
             continue
         searchable = " ".join([record["statement"], record["category"], *record["tags"]])
-        if terms <= words(searchable):
-            relevant.append(record)
-            ranked.append((
-                (CATEGORY_PRIORITY[record["category"]], -len(record_scope.parts), record["id"]),
-                {
-                    "id": record["id"], "category": record["category"],
-                    "statement": record["statement"], "scope": record["scope"],
-                    "sources": [source["path"] for source in record["sources"]],
-                },
-            ))
+        if not terms <= words(searchable):
+            continue
+        if record["status"] == "stale":
+            stale += 1
+            continue
+        record_scope = validated_scope(project, record["scope"])
+        relevant.append(record)
+        ranked.append((
+            (CATEGORY_PRIORITY[record["category"]], -len(record_scope.parts), record["id"]),
+            {
+                "id": record["id"], "category": record["category"],
+                "statement": record["statement"], "scope": record["scope"],
+                "sources": [source["path"] for source in record["sources"]],
+            },
+            fact(record),
+        ))
     ranked.sort(key=lambda item: item[0])
-    matches = [item[1] for item in ranked]
+    matches = []
+    observed = set()
+    for _, match, signature in ranked:
+        if signature not in observed:
+            observed.add(signature)
+            matches.append(match)
 
     result = {
         "instructions": emitted_instructions,
@@ -399,6 +560,10 @@ def bounded_context(args, project, records):
         "instruction_digests": digests,
         "records": [], "omitted_records": len(matches),
     }
+    if stale:
+        result["stale_records"] = stale
+    if len(ranked) != len(matches):
+        result["duplicate_records"] = len(ranked) - len(matches)
     if unchanged:
         result["unchanged_instructions"] = unchanged
     envelope = len(encode(result)) + 1
@@ -422,6 +587,51 @@ def bounded_context(args, project, records):
     return result
 
 
+def pending_candidates(args, records, project):
+    retired = superseded_ids(records)
+    candidates = [record for record in records.values()
+                  if (args.id is None and record["status"] == "candidate")
+                  or (args.id == record["id"] and record["status"] != "approved")]
+    result = {"candidates": [], "omitted_candidates": len(candidates)}
+    if not 0 < args.budget <= 32768 or len(encode(result)) + 1 > args.budget:
+        raise ValueError("Pending preview requires a byte budget that fits its metadata (maximum 32768)")
+    for record in candidates:
+        duplicates, conflicts = matches_and_conflicts(record, records, retired)
+        entry = {key: record[key] for key in ("id", "category", "statement", "scope",
+                                              "sources", "candidate_sha256", "status")}
+        if "proposal" in record:
+            entry["proposal"] = record["proposal"]
+        scope_validation = "not_applicable"
+        source_validation = "not_approvable"
+        if record["status"] == "candidate":
+            try:
+                validated_scope(project, record["scope"])
+            except (OSError, ValueError):
+                scope_validation = "unavailable"
+            else:
+                scope_validation = "current"
+            try:
+                revalidate_sources(project, (record,))
+            except (OSError, ValueError):
+                source_validation = "changed_during_preview"
+            else:
+                source_validation = "current"
+        entry.update(source_validation=source_validation, scope_validation=scope_validation,
+                     duplicates=duplicates[:MAX_WARNING_IDS], duplicate_count=len(duplicates),
+                     possible_conflicts=conflicts[:MAX_WARNING_IDS], conflict_count=len(conflicts))
+        link = record.get("proposal", {}).get("supersedes")
+        if link:
+            try:
+                entry["supersession_available"] = supersession_target(record, records) not in retired
+            except ValueError:
+                entry["supersession_available"] = False
+        proposed = {"candidates": [*result["candidates"], entry],
+                    "omitted_candidates": result["omitted_candidates"] - 1}
+        if len(encode(proposed)) + 1 <= args.budget:
+            result = proposed
+    return result
+
+
 def run(args, project, store):
     records = read_records(store, project) if store is not None else {}
     if args.memory_action == "candidate":
@@ -432,21 +642,40 @@ def run(args, project, store):
         return record, 0
 
     refresh(records, store, project)
-    if args.memory_action == "approve":
+    if args.memory_action == "pending":
+        return pending_candidates(args, records, project), 0
+    if args.memory_action in ("approve", "reject"):
         record = records.get(args.id)
         if record is None or record["status"] != "candidate" or record["candidate_sha256"] != args.expect:
-            raise ValueError("Approval requires a current candidate and its exact reviewed digest")
+            raise ValueError("Decision requires a current candidate and its exact reviewed digest")
+        if args.memory_action == "reject":
+            record["status"] = "rejected"
+            validate_record(record, args.id, project)
+            save_record(store, record)
+            return record, 0
+        retired = superseded_ids(records)
+        target = supersession_target(record, records)
+        if target in retired:
+            raise ValueError("The exact knowledge record is already superseded")
+        duplicates, _ = matches_and_conflicts(record, records, retired)
+        if any(records[record_id]["approval"] is not None for record_id in duplicates):
+            raise ValueError("Equivalent verified knowledge already exists")
         record["status"] = "approved"
         record["approval"] = {"approved_by": args.approved_by, "candidate_sha256": args.expect,
                               "approved_at": datetime.now(timezone.utc).isoformat()}
         record["evidence_ref"] = args.evidence_ref
         validate_record(record, args.id, project)
-        save_record(store, record, lambda: revalidate_sources(project, (record,)))
+        def verify_approval():
+            validated_scope(project, record["scope"])
+            revalidate_sources(project, (record,))
+
+        save_record(store, record, verify_approval)
         return record, 0
     if args.memory_action == "validate":
         if getattr(args, "details", False):
             digests = {}
             details = {}
+            retired = superseded_ids(records)
             for key, record in records.items():
                 changed = []
                 for source in record["sources"]:
@@ -467,6 +696,8 @@ def run(args, project, store):
                     "sources": [source["path"] for source in record["sources"]],
                     "changed_sources": changed,
                 }
+                if key in retired:
+                    details[key]["superseded"] = True
             return details, int(any(item["status"] == "stale" for item in details.values()))
         statuses = {key: record["status"] for key, record in records.items()}
         return statuses, int("stale" in statuses.values())
@@ -520,6 +751,12 @@ def add_memory_command(commands):
     approve.add_argument("--approved-by", required=True)
     approve.add_argument("--expect", required=True)
     approve.add_argument("--evidence-ref")
+    reject = actions.add_parser("reject", allow_abbrev=False)
+    reject.add_argument("id")
+    reject.add_argument("--expect", required=True)
+    pending = actions.add_parser("pending", allow_abbrev=False)
+    pending.add_argument("--id")
+    pending.add_argument("--budget", type=int, default=8192)
     validate_cmd = actions.add_parser("validate", allow_abbrev=False)
     validate_cmd.add_argument("--details", action="store_true")
     retrieve = actions.add_parser("retrieve", allow_abbrev=False)
