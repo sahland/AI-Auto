@@ -567,7 +567,10 @@ def task_command(args):
             or (getattr(args, "daily", False) and getattr(args, "verify_local", False))
         ):
             raise ValueError("--steps requires --usage without another action")
+        from core.execution.project_identity import require_current
+
         current = workspace_snapshot(args.project)
+        require_current(current)
         project = {"project": str(current.root), "root_identity": list(current.root_identity)}
         if args.task_action == "upgrade":
             from adapters.codex.task_execution import upgrade_checkout

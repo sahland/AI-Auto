@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
@@ -478,8 +479,12 @@ def run(args, project, store):
 
 def memory_command(args):
     try:
+        from core.execution.project_identity import require_current
+
         root = project_root(args.project)
-        project = {"project": str(root), "root_identity": list(identity(root.stat()))}
+        physical = identity(root.stat())
+        require_current(SimpleNamespace(root=root, root_identity=physical))
+        project = {"project": str(root), "root_identity": list(physical)}
         store = args.store if args.store is not None else Path.home() / ".local/state/aiauto/memory"
         with ExitStack() as stack:
             try:

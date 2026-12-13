@@ -927,7 +927,10 @@ def unused_host_attempt(state, current, lock, check, confirmed_state):
 
 @contextmanager
 def host_verification(args, argv, timeout):
+    from core.execution.project_identity import require_current
+
     current = workspace_snapshot(args.project)
+    require_current(current)
     project = {"project": str(current.root), "root_identity": list(current.root_identity)}
     task_key = hashlib.sha256(args.task_id.encode("utf-8")).hexdigest()
     with memory.store_directory(args.task_store, project, create=False, nonblocking=True, init_lock=False) as store:
