@@ -41,11 +41,11 @@ def main(*, streaming=False, standalone=False):
     from adapters.codex.task_execution import host_verification, managed_host_receipt
 
     task_id = getattr(args, "task_id", None)
-    guard = nullcontext()
+    guard = nullcontext((None, None))
     if task_id is not None:
         if not all((task_id, args.task_store, args.contract, args.receipt, args.attempt_id)):
             parser.error("Registered host verification requires task, store, contract, receipt and attempt")
-        guard = host_verification(args, tuple(command), timeout)
+        guard = host_verification(args, tuple(command), timeout, with_custody=True)
     elif (getattr(args, "task_store", None) is not None
           or getattr(args, "confirm_legacy_state", None) is not None
           or (args.attempt_id is not None and managed_host_receipt(args.receipt))):
@@ -64,12 +64,12 @@ def main(*, streaming=False, standalone=False):
             blocking = os.get_blocking(output_fd)
             os.set_blocking(output_fd, False)
         try:
-            with guard as expected_state:
+            with guard as (expected_state, verify_custody):
                 result = collect(
                     args.project, args.check_id, tuple(command), args.log, timeout,
                     receipt_path=args.receipt, contract_path=args.contract,
                     output_fd=output_fd, cancellation=cancellation, attempt_id=args.attempt_id,
-                    expected_state=expected_state,
+                    expected_state=expected_state, verify_custody=verify_custody,
                 )
         finally:
             if output_fd is not None:

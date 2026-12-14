@@ -891,7 +891,7 @@ class TaskExecutionTests(unittest.TestCase):
 
     def test_universal_work_skill_only_recommends_an_approved_budget(self):
         skill = (Path(__file__).resolve().parents[1] / "core/skills/aiauto-work/SKILL.md").read_text()
-        self.assertIn("obtain approval for `--timeout SECONDS`", skill)
+        self.assertIn("`--check-budget CHECK SECONDS` for each already approved check budget", skill)
         for project_detail in ("FullBuy", "Gradle", "900"):
             self.assertNotIn(project_detail, skill)
 

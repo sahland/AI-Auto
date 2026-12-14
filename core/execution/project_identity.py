@@ -77,7 +77,7 @@ def catalog(current):
     record, _ = optional_object(path, current.root_identity, private=True)
     if record is None:
         return None
-    if (record.keys() != {"id", "project", "persistent_id", "admin", "marker", "active", "historical",
+    if (record.keys() - {"historical_coordination"} != {"id", "project", "persistent_id", "admin", "marker", "active", "historical",
                           "stores", "store_identities", "coordination", "last_confirmation"}
             or record["id"] != CATALOG or record["project"] != str(current.root)
             or not isinstance(record["persistent_id"], str)
@@ -99,12 +99,34 @@ def catalog(current):
                    or any(value is not None and not physical_id(value) for value in identities.values())
                    for kind, identities in record["store_identities"].items())):
         raise ValueError("Invalid project continuity catalog")
+    custody = record.get("historical_coordination", [])
+    if (not isinstance(custody, list) or not all(
+        isinstance(row, dict) and row.keys() == {"root_identity", "directory_identity"}
+        and row["root_identity"] in record["historical"] and physical_id(row["directory_identity"])
+        for row in custody
+    ) or len({tuple(row["root_identity"]) for row in custody}) != len(custody)):
+        raise ValueError("Invalid historical checkout custody")
     return record
 
 
-def admin_directory(current):
+def git_directory(current):
     raw = os.fsdecode(git(current.root, "rev-parse", "--absolute-git-dir").rstrip(b"\n"))
-    path = artifact_path(raw)
+    return artifact_path(raw)
+
+
+def orphan_marker(current):
+    direct = current.root / ".git"
+    path = direct if direct.is_dir() and not direct.is_symlink() else git_directory(current)
+    with artifact(path / MARKER) as item:
+        try:
+            item.metadata()
+        except FileNotFoundError:
+            return False
+    return True
+
+
+def admin_directory(current):
+    path = git_directory(current)
     with directory(path, None) as fd:
         metadata = os.fstat(fd)
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022:
@@ -139,6 +161,8 @@ def namespace(current, physical):
 def public_status(current, record):
     result = {"status": "UNREGISTERED", "current": namespace(current, current.root_identity)}
     if record is None:
+        if orphan_marker(current):
+            result.update(status="AMBIGUOUS", reason="identity_marker_without_catalog")
         return result
     status, _, _ = continuity(current, record)
     return result | {
@@ -153,7 +177,8 @@ def status(current):
 
 def require_current(current):
     record = catalog(current)
-    if record is not None and continuity(current, record)[0] != "BOUND":
+    valid = not orphan_marker(current) if record is None else continuity(current, record)[0] == "BOUND"
+    if not valid:
         raise ValueError("Project checkout identity changed. Run identity status and inspect before continuing")
 
 
@@ -547,7 +572,10 @@ def recover(current, confirmation):
                 raise ValueError("Recovery plan changed or unresolved ownership requires reconciliation")
             updated = record | {"active": list(current.root_identity), "admin": admin, "marker": marker_id,
                                 "historical": [*record["historical"], record["active"]],
-                                "last_confirmation": confirmation, **inventory_identity(report, current)}
+                                "last_confirmation": confirmation, **inventory_identity(report, current),
+                                "historical_coordination": [*record.get("historical_coordination", []),
+                                    {"root_identity": record["active"],
+                                     "directory_identity": inventory_identity(report, previous)["coordination"]}]}
             def fresh():
                 verify()
                 require_unchanged(current, record, "REMOUNT")

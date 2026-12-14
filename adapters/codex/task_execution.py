@@ -73,7 +73,7 @@ def _valid_ag_claim(entry):
 
 
 def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, existing_usage=None, *,
-                                  require_endpoints=False):
+                                  require_endpoints=False, current=None):
     from adapters.antigravity import telemetry as ag_telemetry
 
     start_step, end_step = ag_telemetry.parse_step_range(step_range)
@@ -103,6 +103,8 @@ def interactive_antigravity_usage(path, step_range, shared, owner, attempt_id, e
     observation_digest = hashlib.sha256(memory.encode(scoped_summary)).hexdigest()
 
     claim_id = "ag-telemetry-" + conv_key
+    if current is not None:
+        interactive_telemetry.require_no_historical_claim(current, claim_id)
     lock, _ = shared
     location = Artifact(lock.path.parent / (claim_id + ".json"), lock.parent_fd, lock.excluded)
     claim_entry = {
@@ -199,6 +201,7 @@ def native_usage(native, current, shared, owner, *, rollout=None):
         raise ValueError("Rollout does not match the recorded native exec identity")
     if thread is not None:
         try:
+            interactive_telemetry.require_no_historical_claim(current, *interactive_telemetry.codex_claim_keys(thread))
             interactive_telemetry.require_no_claim(shared, "codex-interactive-", thread)
         except ValueError as error:
             raise AttributionConflict(str(error)) from error
@@ -413,7 +416,8 @@ def host_checkout(current, store):
         require_enrolled(shared, store)
         if pending is not None:
             raise ValueError("Unresolved checkout execution requires reconciliation before host verification")
-        yield
+        yield shared
+        shared[0].verify(shared[1])
 
 
 def pending_interactive_usage(state):
@@ -450,7 +454,11 @@ def collect_interactive_economics(state, current, store, fresh):
             changed, issues = refresh_interactive_usage(candidate, current, shared, owner)
             if changed:
                 candidate["revision"] += 1
-                memory.save_record(store, candidate, fresh)
+                def verify():
+                    fresh()
+                    shared[0].verify(shared[1])
+
+                memory.save_record(store, candidate, verify)
                 state.update(candidate)
             return issues
     except (OSError, ValueError, RuntimeError):
@@ -469,17 +477,22 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     if args.drive and args.register_check and set(budgets) != {args.register_check}:
         raise ValueError("Explicit driven registration requires the approved budget for that check only")
 
+    def verify_custody():
+        lock.verify(stream)
+        shared[0].verify(shared[1])
+
     def fresh():
         if workspace_snapshot(root) != current:
             raise ValueError("Project state changed during task operation")
         if load_contract(state["contract"], current).digest != contract.digest:
             raise ValueError("Approved contract changed")
+        verify_custody()
 
     def checkpoint(*, check_state=True, operator=None):
         state["revision"] += 1
         if operator:
             task.operator_checkpoint(state, operator)
-        memory.save_record(store, state, fresh if check_state else lambda: None)
+        memory.save_record(store, state, fresh if check_state else verify_custody)
 
     def assess():
         phase = progress(contract.selected_route, tuple(state["completed"]))
@@ -647,7 +660,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                 )
             observed = interactive_antigravity_usage(
                 path, args.steps, shared, owner, interactive_match["id"],
-                existing_usage=interactive_match.get("usage"),
+                existing_usage=interactive_match.get("usage"), current=current,
             )
             if interactive_match.get("usage") != observed:
                 interactive_match["usage"] = observed
@@ -710,7 +723,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                 path, steps = args.antigravity_usage
                 entry["usage"] = interactive_antigravity_usage(
                     path, steps, shared, owner, entry["id"], existing_usage=entry.get("usage"),
-                    require_endpoints=True
+                    require_endpoints=True, current=current
                 )
             except (OSError, ValueError, TypeError, RuntimeError):
                 interactive_issues[entry["id"]] = "unavailable_or_conflicting_transcript"
@@ -940,6 +953,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
                         receipt_path=receipt,
                         contract_path=state["contract"], attempt_id=entry["attempt_id"],
                         cancellation=cancellation, expected_state=entry.get("registration_state"),
+                        verify_custody=verify_custody,
                     )
                 entry["duration_seconds"] = result.elapsed_seconds
                 entry["result"] = {
@@ -1033,7 +1047,7 @@ def unused_host_attempt(state, current, lock, check, confirmed_state):
 
 
 @contextmanager
-def host_verification(args, argv, timeout):
+def host_verification(args, argv, timeout, *, with_custody=False):
     from core.execution.project_identity import require_current
 
     current = workspace_snapshot(args.project)
@@ -1042,7 +1056,7 @@ def host_verification(args, argv, timeout):
     task_key = hashlib.sha256(args.task_id.encode("utf-8")).hexdigest()
     with memory.store_directory(args.task_store, project, create=False, nonblocking=True, init_lock=False) as store:
         lock, stream = store
-        with host_checkout(current, store):
+        with host_checkout(current, store) as shared:
             location = Artifact(lock.path.parent / (task_key + ".json"), lock.parent_fd, lock.excluded)
             state = task.load_state(location)
             contract_path = artifact_path(args.contract)
@@ -1062,8 +1076,12 @@ def host_verification(args, argv, timeout):
                     or log != artifact_path(args.log) or entry["timeout_seconds"] != timeout
                     or contract.checks[args.check_id] != argv):
                 raise ValueError("Host handoff differs from the latest registered verification attempt")
-            lock.verify(stream)
-            yield expected
+            def verify_custody():
+                lock.verify(stream)
+                shared[0].verify(shared[1])
+
+            verify_custody()
+            yield (expected, verify_custody) if with_custody else expected
 
 
 def verification_handoff(root, state, contract, entry, log, lock, confirmed_state=None):

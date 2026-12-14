@@ -284,7 +284,7 @@ class ProjectIdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 projects.register(self.snapshot, (), ())
         marker = (self.root / ".git" / projects.MARKER).read_bytes()
-        self.assertEqual(projects.status(self.snapshot)["status"], "UNREGISTERED")
+        self.assertEqual(projects.status(self.snapshot)["status"], "AMBIGUOUS")
         self.assertEqual(projects.register(self.snapshot, (), ())["status"], "BOUND")
         self.assertEqual((self.root / ".git" / projects.MARKER).read_bytes(), marker)
 

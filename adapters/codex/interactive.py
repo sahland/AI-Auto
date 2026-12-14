@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -203,11 +203,50 @@ def require_no_claim(shared, prefix, thread):
     raise ValueError("Codex thread is already attributed through a different execution mode")
 
 
+def require_no_historical_claim(current, *keys):
+    from adapters.codex.task_execution import checkout_execution, store_identity
+    from core.execution.project_identity import catalog
+
+    record = catalog(current)
+    if record is None or not record["historical"]:
+        return
+    pinned = {tuple(row["root_identity"]): row["directory_identity"]
+              for row in record.get("historical_coordination", [])}
+    for previous in record["historical"]:
+        expected = pinned.get(tuple(previous))
+        if expected is None:
+            raise ValueError("Historical telemetry custody is unavailable")
+        prior = replace(current, root_identity=tuple(previous))
+        with checkout_execution(prior, existing=True) as (store, pending):
+            lock, stream = store
+            actual = store_identity(store)
+            if pending is not None or not (actual == expected or (
+                expected[1] == actual[1] and actual[0] == current.root_identity[0]
+                and expected[0] in {item[0] for item in record["historical"]}
+            )):
+                raise ValueError("Historical telemetry custody is unavailable")
+            Artifact(lock.path.parent / "execution.json", lock.parent_fd, lock.excluded).metadata()
+            for key in keys:
+                item = Artifact(lock.path.parent / (key + ".json"), lock.parent_fd, lock.excluded)
+                try:
+                    item.metadata()
+                except FileNotFoundError:
+                    continue
+                raise ValueError("Conversation already attributed in a historical checkout namespace")
+            lock.verify(stream)
+
+
+def codex_claim_keys(thread):
+    digest = hashlib.sha256(thread.encode("ascii")).hexdigest()
+    return "telemetry-" + digest, "codex-interactive-" + digest
+
+
 def claim(binding, attempt, current, shared, owner):
     lines = rollout_lines(binding, current)
     observed = measure(lines, binding, current)
     if observed is None:
         return None
+    require_no_historical_claim(current, *codex_claim_keys(binding["thread"]))
     require_no_claim(shared, "telemetry-", binding["thread"])
     key, item = thread_claim(shared, "codex-interactive-", binding["thread"])
     try:

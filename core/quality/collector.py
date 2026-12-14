@@ -156,7 +156,7 @@ def execute(argv, root, stream, timeout, output_fd, cancellation):
 def collect(
     project, check_id, argv, log_path, timeout=DEFAULT_TIMEOUT, *,
     receipt_path=None, contract_path=None, output_fd=None, cancellation=None,
-    attempt_id=None, expected_state=None,
+    attempt_id=None, expected_state=None, verify_custody=None,
 ):
     if not isinstance(check_id, str) or not check_id.strip():
         raise ValueError("Invalid check identifier")
@@ -206,6 +206,8 @@ def collect(
         started = time.monotonic()
         if expected_state is not None and workspace_snapshot(before.root) != before:
             raise ValueError("Workspace changed before verification launch")
+        if verify_custody is not None:
+            verify_custody()
         code, status, reason = execute(
             argv, before.root, stream, timeout, output_fd, cancellation,
         )
@@ -253,6 +255,8 @@ def collect(
                 timeout_seconds=bound_timeout,
             )
 
+        if verify_custody is not None:
+            verify_custody()
         cancellation.commit()
         if record is not None:
             write_receipt(receipt, record)
