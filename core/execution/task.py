@@ -443,6 +443,45 @@ def run(args, current, project, store):
             lock.verify(lock_stream)
         return result, code
 
+    if action == "verification-plan":
+        from adapters.codex.task_execution import checkout_execution, require_enrolled
+        from core.quality import verification_plan
+
+        coordination = "unavailable"
+        shared = None
+        with ExitStack() as stack:
+            try:
+                shared, pending = stack.enter_context(checkout_execution(current, existing=True))
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    require_enrolled(shared, store)
+                except ValueError:
+                    coordination = "not_enrolled_or_inventory_pending"
+                else:
+                    coordination = "clear" if pending is None else "reservation_present"
+            if args.impact_map is not None and args.base is None:
+                raise ValueError("--impact-map requires an explicit --base commit")
+            impact = verification_plan.impact(current, contract, args.base, args.impact_map) if args.base is not None else None
+            decision, next_action, checks = assess(state, current, contract, phase)
+            result = {"task_id": args.id, "revision": state["revision"], "advisory_only": True,
+                      "gate_outcome": decision["outcome"] if coordination == "clear" else "BLOCKED",
+                      "next_action": next_action if coordination == "clear" else "inspect_checkout_coordination",
+                      "coordination": coordination, "independent_review_required": contract.selected_route.independent_review,
+                      "current_pass": [check for check in contract.checks if checks[check] == "PASS"],
+                      "remaining_mandatory": [check for check in contract.checks if checks[check] != "PASS"],
+                      "checks": verification_plan.evidence(state, current, contract, checks)}
+            if impact is not None:
+                result["impact"] = impact
+            fresh()
+            if load_contract(state["contract"], current).digest != contract.digest:
+                raise ValueError("Approved contract changed during verification planning")
+            lock.verify(lock_stream)
+            if shared is not None:
+                shared[0].verify(shared[1])
+            return result, 0
+
     if action == "economics":
         from adapters.codex.task_execution import collect_interactive_economics
 
@@ -612,7 +651,7 @@ def task_command(args):
                 raise ValueError("Task ID is required")
             path = args.store or default_store()
             with memory.store_directory(path, project, create=args.task_action == "start",
-                                        init_lock=not getattr(args, "show_handoff", None)) as store:
+                                        init_lock=args.task_action != "verification-plan" and not getattr(args, "show_handoff", None)) as store:
                 result, code = run(args, current, project, store)
         sys.stdout.buffer.write(memory.encode(result) + b"\n")
         return code
@@ -637,6 +676,9 @@ def add_task_command(commands, singleton):
     status = actions.add_parser("status", allow_abbrev=False)
     status.add_argument("--show-handoff", action=singleton, metavar="CHECK")
     status.add_argument("--confirm-legacy-state", action=singleton, metavar="FINGERPRINT")
+    plan = actions.add_parser("verification-plan", allow_abbrev=False)
+    plan.add_argument("--base", action=singleton, metavar="FULL_COMMIT")
+    plan.add_argument("--impact-map", type=Path, action=singleton)
     economics = actions.add_parser("economics", allow_abbrev=False)
     economics.add_argument("--compact", action="store_true")
     context = actions.add_parser("context", allow_abbrev=False)
