@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from adapters.codex import execution, interactive as interactive_telemetry, telemetry
-from core.context import memory
+from core.context import memory, navigate
 from core.execution import task
 from core.execution.protocol import progress
 from core.measurement import economics
@@ -695,7 +695,7 @@ def run_locked(args, state, current, project, contract, store, shared, pending):
     if args.interactive == "start":
         if active is not None or target.next_phase not in ("IMPLEMENT", "EXECUTE"):
             raise ValueError("Interactive checkpoint must match the current implementation attempt")
-        if args.term or args.tag or args.instruction:
+        if args.term or args.tag or args.instruction or navigate.requested_sources(args):
             if args.budget <= 0:
                 raise ValueError("Context budget must be positive")
             # Read-only retrieval precedes every state change in this invocation.

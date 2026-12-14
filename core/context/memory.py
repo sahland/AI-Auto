@@ -38,6 +38,7 @@ STATES = {"candidate", "approved", "stale", "rejected"}
 MAX_PROPOSAL_BYTES = 4096
 MAX_PROPOSAL_LINKS = 8
 MAX_WARNING_IDS = 5
+MAX_KNOWN_INSTRUCTION_BYTES = 2 * 1024 * 1024
 
 
 def encode(data):
@@ -442,19 +443,32 @@ def words(text):
     return set(re.findall(r"[^\W_]+", text.casefold()))
 
 
-def mandatory_instructions(project, scope, required, budget):
-    parents = [*reversed(scope.parents), scope]
+def mandatory_instructions(project, scope, required, budget, *, extra_scopes=(), known=None):
+    known = known or {}
+    parents = dict.fromkeys(parent for item in (scope, *extra_scopes)
+                            for parent in (*reversed(item.parents), item))
     instructions = {}
     order = []
     conflicts = False
+
+    def add(name, stream):
+        nonlocal budget
+        cached = known.get(name)
+        limit = max(budget, MAX_KNOWN_INSTRUCTION_BYTES) if cached else budget
+        item = read_instruction(stream, limit)
+        if not cached or hashlib.sha256(item[0]).hexdigest() != cached:
+            if len(item[0]) > budget:
+                raise ValueError("Byte budget cannot fit mandatory instructions")
+            budget -= len(item[0])
+        instructions[name] = item
+
     for parent in parents:
         count = 0
         for filename in ("AGENTS.md", "AGENTS.override.md"):
             name = (parent / filename).as_posix()
             with open_source(project, name, missing_ok=True) as stream:
                 if stream is not None:
-                    instructions[name] = read_instruction(stream, budget)
-                    budget -= len(instructions[name][0])
+                    add(name, stream)
                     order.append(name)
                     count += 1
         conflicts |= count > 1
@@ -466,8 +480,7 @@ def mandatory_instructions(project, scope, required, budget):
     for name in required:
         if name not in instructions:
             with open_source(project, name) as stream:
-                instructions[name] = read_instruction(stream, budget)
-                budget -= len(instructions[name][0])
+                add(name, stream)
     if required and (conflicts or set(order) <= set(required)):
         order = list(required)
     else:
@@ -500,15 +513,22 @@ def parse_known_instructions(entries):
     return known
 
 
-def bounded_context(args, project, records):
+def bounded_context(args, project, records, *, source_context=None):
     scope = validated_scope(project, args.scope)
     terms = set().union(*(words(term) for term in args.term))
     tags = {tag.casefold() for tag in args.tag}
-    if (not terms and not tags) or args.budget <= 0:
-        raise ValueError("Retrieval requires terms or tags and a positive byte budget")
+    if (not terms and not tags and source_context is None) or args.budget <= 0:
+        raise ValueError("Retrieval requires terms, tags or explicit sources and a positive byte budget")
 
     known = parse_known_instructions(getattr(args, "known_instruction", ()))
-    instructions, order = mandatory_instructions(project, scope, args.instruction, args.budget)
+    extra_scopes = tuple(sorted({validated_scope(project, Path(item["file"]).parent.as_posix())
+                                 for item in source_context["files"]})) if source_context else ()
+
+    def read_instructions():
+        return mandatory_instructions(project, scope, args.instruction, args.budget,
+                                      extra_scopes=extra_scopes, known=known)
+
+    instructions, order = read_instructions()
     digests = {
         name: hashlib.sha256(value[0]).hexdigest()
         for name, value in instructions.items()
@@ -525,7 +545,7 @@ def bounded_context(args, project, records):
     relevant = []
     stale = 0
     retired = superseded_ids(records)
-    for record in records.values():
+    for record in records.values() if terms or tags else ():
         if (record["id"] in retired or record["approval"] is None
                 or not tags <= set(record["tags"]) or not scope.is_relative_to(Path(record["scope"]))):
             continue
@@ -560,6 +580,8 @@ def bounded_context(args, project, records):
         "instruction_digests": digests,
         "records": [], "omitted_records": len(matches),
     }
+    if source_context is not None:
+        result["sources"] = source_context
     if stale:
         result["stale_records"] = stale
     if len(ranked) != len(matches):
@@ -568,7 +590,10 @@ def bounded_context(args, project, records):
         result["unchanged_instructions"] = unchanged
     envelope = len(encode(result)) + 1
     if envelope > args.budget:
-        raise ValueError("Byte budget cannot fit mandatory instructions and output metadata")
+        category = "mandatory instructions, requested sources and output metadata" if source_context else (
+            "mandatory instructions and output metadata"
+        )
+        raise ValueError(f"Byte budget cannot fit {category}")
     used = 0
     for match in matches:
         remaining = result["omitted_records"] - 1
@@ -581,7 +606,7 @@ def bounded_context(args, project, records):
         result["omitted_records"] = remaining
         used += size
         envelope += metadata_delta
-    if mandatory_instructions(project, scope, args.instruction, args.budget) != (instructions, order):
+    if read_instructions() != (instructions, order):
         raise ValueError("Instruction set changed during validation")
     revalidate_sources(project, relevant)
     return result
@@ -632,7 +657,7 @@ def pending_candidates(args, records, project):
     return result
 
 
-def run(args, project, store):
+def run(args, project, store, *, source_context=None):
     records = read_records(store, project) if store is not None else {}
     if args.memory_action == "candidate":
         if args.id in records:
@@ -701,7 +726,7 @@ def run(args, project, store):
             return details, int(any(item["status"] == "stale" for item in details.values()))
         statuses = {key: record["status"] for key, record in records.items()}
         return statuses, int("stale" in statuses.values())
-    result = bounded_context(args, project, records)
+    result = bounded_context(args, project, records, source_context=source_context)
     if store is not None:
         lock, stream = store
         lock.verify(stream)

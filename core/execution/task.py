@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from core.context import memory
+from core.context import memory, navigate
 from core.measurement import economics
 from core.execution.protocol import progress, required_phases
 from core.quality.artifacts import Artifact, artifact, artifact_path
@@ -361,11 +361,16 @@ def memory_store_path(args):
 def task_context(args, project):
     path = memory_store_path(args)
     with ExitStack() as stack:
-        try:
-            store = stack.enter_context(memory.store_directory(path, project, create=False, nonblocking=True))
-        except memory.MissingStore:
-            store = None
-        return memory.run(args, project, store)
+        source_context = None
+        if navigate.requested_sources(args):
+            source_context = stack.enter_context(navigate.context_sources(project, **navigate.selections_for(args)))
+        store = None
+        if source_context is None or args.term or args.tag:
+            try:
+                store = stack.enter_context(memory.store_directory(path, project, create=False, nonblocking=True))
+            except memory.MissingStore:
+                pass
+        return memory.run(args, project, store, source_context=source_context)
 
 
 def run(args, current, project, store):
@@ -538,6 +543,8 @@ def default_store():
 
 def task_command(args):
     try:
+        if navigate.requested_sources(args) and args.task_action == "execute" and getattr(args, "interactive", None) != "start":
+            raise ValueError("Select source context with task context or advance --interactive start")
         if getattr(args, "propose_knowledge", None) is not None and not args.drive:
             raise ValueError("--propose-knowledge requires --drive")
         if getattr(args, "drive", False):
@@ -641,6 +648,7 @@ def add_task_command(commands, singleton):
     context.add_argument("--known-instruction", action="append", default=[], metavar="PATH=SHA256")
     context.add_argument("--budget", type=int, required=True)
     context.add_argument("--record", action="store_true")
+    navigate.add_source_options(context)
     context.set_defaults(memory_action="retrieve")
 
     resume = actions.add_parser("resume", allow_abbrev=False)
@@ -678,6 +686,7 @@ def add_task_command(commands, singleton):
                              register_check=None, verify_local=name == "execute",
                              timeout=None, steps=None, antigravity_usage=None, drive=False, check_budget=None)
         if name == "advance":
+            navigate.add_source_options(execute)
             execute.add_argument("--drive", action="store_true",
                                  help="Advance to the next safe task boundary with a compact result")
             execute.add_argument("--propose-knowledge", type=Path, action=singleton, metavar="FILE",
