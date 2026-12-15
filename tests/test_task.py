@@ -1,6 +1,9 @@
 import argparse
 import io
 import json
+import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -11,6 +14,18 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+
+from core.platform_support import WINDOWS, decode_windows_handoff
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def parse_host_command(command):
+    if WINDOWS:
+        match = re.search(r"--windows-handoff '([^']+)'$", command)
+        if match:
+            return [sys.executable, str(ROOT / "aiauto_local.py"), *decode_windows_handoff(match[1])]
+    return shlex.split(command)
 
 from aiauto_check import SetOnce
 from core.execution.task import add_task_command, task_command
@@ -88,19 +103,22 @@ class TaskTests(unittest.TestCase):
 
     def interrupt_check(self, receipt, attempt_id):
         self.pause.touch()
+        kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
+        interrupt = signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT
+        expected_code = 128 + (signal.SIGBREAK if WINDOWS else signal.SIGINT)
         with subprocess.Popen([
             sys.executable, "-m", "aiauto_check",
             *map(str, self.collector_args(receipt, attempt_id)),
             "--", *self.command,
-        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as check:
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs) as check:
             deadline = time.monotonic() + 5
             while not self.ready.exists() and check.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             if check.poll() is None:
-                check.send_signal(signal.SIGINT)
+                check.send_signal(interrupt)
             _, stderr = check.communicate(timeout=10)
             self.assertTrue(self.ready.exists(), stderr)
-            self.assertEqual(check.returncode, 130, stderr)
+            self.assertEqual(check.returncode, expected_code, stderr)
         self.pause.unlink()
         self.assertFalse(receipt.exists())
 
@@ -357,8 +375,7 @@ class TaskExecutionTests(unittest.TestCase):
         return [sys.executable, "-B", "-c", bootstrap, str(self.base / "coordination"), *argv[1:]]
 
     def host(self, handoff):
-        import shlex
-        return subprocess.run(self.host_argv(shlex.split(handoff["command"])), capture_output=True)
+        return subprocess.run(self.host_argv(parse_host_command(handoff["command"])), capture_output=True)
 
     def recover_host(self, *args, code=0):
         observed, result, calls = self.controller(self.task_args("status", "--show-handoff", *args))
@@ -772,7 +789,7 @@ class TaskExecutionTests(unittest.TestCase):
         def register(timeout):
             handoff = self.advance("--register-check", "tests", "--timeout", timeout,
                                    code=2)["verification"]
-            argv = shlex.split(handoff["command"])
+            argv = parse_host_command(handoff["command"])
             self.assertEqual(argv[argv.index("--") + 1:], command)
             self.assertEqual(float(argv[argv.index("--timeout") + 1]), timeout)
             self.assertEqual(handoff["timeout_seconds"], timeout)
@@ -925,7 +942,7 @@ class TaskExecutionTests(unittest.TestCase):
             recovered = self.recover_host(check)["verification"]
             self.assertEqual(recovered, first)
             self.assertEqual(self.task("status"), registered)
-            argv = shlex.split(recovered["command"])
+            argv = parse_host_command(recovered["command"])
             self.assertEqual(argv[argv.index("--") + 1:], data["checks"][check])
             self.assertEqual(float(argv[argv.index("--timeout") + 1]), seconds)
             result = subprocess.run(self.host_argv(argv), capture_output=True)
@@ -948,8 +965,11 @@ class TaskExecutionTests(unittest.TestCase):
         self.advance("--complete", "IMPLEMENT", code=2)
         handoff = self.advance("--register-check", "tests", code=2)["verification"]
         self.pause.touch()
-        with subprocess.Popen(self.host_argv(shlex.split(handoff["command"])), stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as process:
+        kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
+        interrupt = signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT
+        expected_code = 128 + (signal.SIGBREAK if WINDOWS else signal.SIGINT)
+        with subprocess.Popen(self.host_argv(parse_host_command(handoff["command"])), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, **kwargs) as process:
             try:
                 deadline = time.monotonic() + 5
                 while not self.ready.exists() and process.poll() is None and time.monotonic() < deadline:
@@ -961,13 +981,14 @@ class TaskExecutionTests(unittest.TestCase):
                 self.assertEqual(duplicate.returncode, 2, duplicate.stderr)
                 with patch.object(self, "store", self.base / "other"):
                     denied = self.advance("--interactive", "start", code=2)
-                self.assertIn("temporarily unavailable", denied["reason"].lower())
-                process.send_signal(signal.SIGINT)
+                reason = denied["reason"].lower()
+                self.assertTrue("temporarily unavailable" in reason or "already locked" in reason, reason)
+                process.send_signal(interrupt)
                 process.communicate(timeout=10)
-                self.assertEqual(process.returncode, 130)
+                self.assertEqual(process.returncode, expected_code)
             finally:
                 if process.poll() is None:
-                    process.send_signal(signal.SIGINT)
+                    process.send_signal(interrupt)
                     process.communicate(timeout=10)
         before = self.task("status")
         self.assertTrue(Path(handoff["log"]).exists())
@@ -994,7 +1015,7 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertEqual(self.host(first).returncode, 2)
         self.assertFalse(Path(first["log"]).exists())
         import shlex
-        altered = shlex.split(second["command"])
+        altered = parse_host_command(second["command"])
         altered.append("unapproved argument")
         rejected = subprocess.run(self.host_argv(altered), capture_output=True)
         self.assertEqual(rejected.returncode, 2)
@@ -1072,7 +1093,7 @@ class TaskExecutionTests(unittest.TestCase):
         handoff = self.advance("--register-check", "tests", code=2)["verification"]
         self.assertEqual(handoff["timeout_seconds"], 120)
         import shlex
-        argv = shlex.split(handoff["command"])
+        argv = parse_host_command(handoff["command"])
         index = argv.index("--timeout") + 1
         self.assertEqual(float(argv[index]), 120)
         self.assertEqual(self.task("status")["attempts"][0]["timeout_seconds"], 120)
@@ -1081,8 +1102,9 @@ class TaskExecutionTests(unittest.TestCase):
         self.assertEqual(rejected.returncode, 2)
         self.assertFalse(Path(handoff["log"]).exists())
         self.assertFalse(Path(handoff["receipt"]).exists())
-        local = subprocess.run(["/bin/sh", "-ec", shlex.join(self.host_argv(shlex.split(handoff["command"])))],
-                               capture_output=True, text=True)
+        local_cmd = (self.host_argv(parse_host_command(handoff["command"])) if WINDOWS
+                     else ["/bin/sh", "-ec", shlex.join(self.host_argv(shlex.split(handoff["command"])))])
+        local = subprocess.run(local_cmd, capture_output=True, text=True)
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertEqual(self.advance()["next_action"], "done")
         state = self.task("status")
@@ -1418,9 +1440,12 @@ with (patch.object(task_execution, "coordination_root", return_value=coordinatio
 
     def test_execute_coordinates_stores_and_allows_unrelated_checkout(self):
         self.prepare()
-        alias = self.base / "alias"
-        alias.symlink_to(self.project, target_is_directory=True)
-        second = self.alternate_store("second", alias)
+        if WINDOWS:
+            second = self.alternate_store("second", self.project)
+        else:
+            alias = self.base / "alias"
+            alias.symlink_to(self.project, target_is_directory=True)
+            second = self.alternate_store("second", alias)
         other = self.base / "other-project"
         self.make_project(other)
         independent = self.alternate_store("independent", other)

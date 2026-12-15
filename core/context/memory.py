@@ -1,6 +1,5 @@
 """Supplemental project knowledge (C-CTX-001, C-CTX-004 through C-CTX-007)."""
 
-import fcntl
 import hashlib
 import io
 import json
@@ -16,8 +15,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from core.platform_support import (WINDOWS, create_file, file_stat, list_directory,
+                                   lock_exclusive, remove_file, replace_file, require_private)
 from core.quality.artifacts import Artifact, artifact, artifact_path, directory, identity
-from core.quality.fingerprint import project_root
+from core.quality.fingerprint import checkout_identity, project_root
 from core.quality.gate import valid_state
 from core.quality.receipt import log_digest, read_json_object, valid_timestamp
 
@@ -154,9 +155,7 @@ def store_directory(path, project, *, create, nonblocking=False, init_lock=True)
             fd = stack.enter_context(directory(path, excluded, create=create))
         except FileNotFoundError as error:
             raise MissingStore("Memory store is absent") from error
-        metadata = os.fstat(fd)
-        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
-            raise ValueError("Memory directory must be private and developer-controlled")
+        require_private(fd)
         lock = Artifact(path / ".lock", fd, excluded)
         if init_lock:
             try:
@@ -164,8 +163,8 @@ def store_directory(path, project, *, create, nonblocking=False, init_lock=True)
                     pass
             except FileExistsError:
                 pass
-        with lock.open(verify_on_close=False) as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        with lock.open(verify_on_close=False, **({"writable": True} if WINDOWS else {})) as stream:
+            lock_exclusive(stream, nonblocking)
             lock.verify(stream)
             yield lock, stream
 
@@ -175,7 +174,7 @@ def save_record(store, record, before_commit=lambda: None):
     lock.verify(lock_stream)
     fd = lock.parent_fd
     temporary = f".{uuid4().hex}.tmp"
-    new_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+    new_fd = create_file(fd, temporary)
     try:
         with os.fdopen(new_fd, "wb") as stream:
             stream.write(encode(record) + b"\n")
@@ -185,18 +184,18 @@ def save_record(store, record, before_commit=lambda: None):
     except BaseException:
         lock.verify(lock_stream)
         with suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=fd)
+            remove_file(fd, temporary)
         raise
 
     # A detected pre-commit rotation leaves the retired directory untouched.
     lock.verify(lock_stream)
     # Commit point: the descriptor-relative rename succeeds.
     try:
-        os.replace(temporary, record["id"] + ".json", src_dir_fd=fd, dst_dir_fd=fd)
+        replace_file(fd, temporary, record["id"] + ".json")
     except OSError:
         lock.verify(lock_stream)
         with suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=fd)
+            remove_file(fd, temporary)
         raise
 
 
@@ -204,7 +203,7 @@ def read_records(store, project):
     lock, lock_stream = store
     fd = lock.parent_fd
     records = {}
-    for name in sorted(os.listdir(fd)):
+    for name in sorted(list_directory(fd)):
         if name.endswith(".json"):
             with Artifact(lock.path.parent / name, fd, lock.excluded).open() as stream:
                 record = read_json_object(stream)
@@ -218,7 +217,7 @@ def read_records(store, project):
 def validated_scope(project, value):
     scope = Path(relative(value, scope=True))
     root = Path(project["project"])
-    if identity(root.stat()) != tuple(project["root_identity"]):
+    if checkout_identity(root) != tuple(project["root_identity"]):
         raise ValueError("Project root changed")
     for parent in (*reversed(scope.parents), scope):
         with ExitStack() as stack:
@@ -231,7 +230,7 @@ def validated_scope(project, value):
             # Check each component's spelling from its own parent directory.
             if parent != scope:
                 next_part = scope.parts[len(parent.parts)]
-                if next_part not in os.listdir(fd):
+                if next_part not in list_directory(fd):
                     raise ValueError("Scope requires exact filesystem spelling")
     return scope
 
@@ -240,7 +239,7 @@ def validated_scope(project, value):
 def open_source(project, source, *, missing_ok=False):
     root = Path(project["project"])
     root_identity = tuple(project["root_identity"])
-    if identity(root.stat()) != root_identity:
+    if checkout_identity(root) != root_identity:
         raise ValueError("Project root changed")
     with artifact(root / relative(source)) as location:
         try:
@@ -254,14 +253,14 @@ def open_source(project, source, *, missing_ok=False):
                 raise ValueError("Expected a singly linked regular source file")
             try:
                 with location.open() as stream:
-                    if stamp(os.fstat(stream.fileno())) != stamp(metadata):
+                    if stamp(file_stat(stream.fileno())) != stamp(metadata):
                         raise SourceChanged("Source changed before reading")
                     yield stream
                     if stamp(location.verify(stream)) != stamp(metadata):
                         raise SourceChanged("Source changed while reading")
             except OSError as error:
                 raise SourceChanged("Source became unavailable during reading") from error
-    if identity(root.stat()) != root_identity:
+    if checkout_identity(root) != root_identity:
         raise ValueError("Project root changed")
 
 
@@ -489,7 +488,7 @@ def mandatory_instructions(project, scope, required, budget, *, extra_scopes=(),
 
 
 def read_instruction(stream, budget):
-    metadata = os.fstat(stream.fileno())
+    metadata = file_stat(stream.fileno())
     if metadata.st_size > budget:
         raise ValueError("Byte budget cannot fit mandatory instructions")
     content = stream.read(metadata.st_size + 1)
@@ -738,7 +737,7 @@ def memory_command(args):
         from core.execution.project_identity import require_current
 
         root = project_root(args.project)
-        physical = identity(root.stat())
+        physical = checkout_identity(root)
         require_current(SimpleNamespace(root=root, root_identity=physical))
         project = {"project": str(root), "root_identity": list(physical)}
         store = args.store if args.store is not None else Path.home() / ".local/state/aiauto/memory"

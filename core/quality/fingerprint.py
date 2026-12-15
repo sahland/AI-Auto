@@ -10,7 +10,11 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.quality.artifacts import identity
+from core.platform_support import WINDOWS, directory_stat, file_stat
+from core.quality.artifacts import artifact, directory, identity
+
+if WINDOWS:
+    from core import windows_fs
 
 
 FINGERPRINT_VERSION = 2
@@ -48,14 +52,15 @@ def git(root, *args):
 
 def project_root(project):
     try:
-        root = Path(project).expanduser().resolve(strict=True)
+        root = (windows_fs.canonical_directory(project) if WINDOWS
+                else Path(project).expanduser().resolve(strict=True))
         actual = Path(os.fsdecode(
             git(root, "rev-parse", "--show-toplevel").rstrip(b"\n")
         )).resolve(strict=True)
     except RuntimeError as error:
         raise ValueError("Cannot resolve Git project root") from error
 
-    if not actual.samefile(root):
+    if (actual != root if WINDOWS else not actual.samefile(root)):
         raise ValueError("Expected explicit Git project root")
 
     return actual
@@ -80,14 +85,36 @@ def supported_index(root):
     return b"".join(entries)
 
 
+def checkout_identity(root):
+    if WINDOWS:
+        with directory(root, None) as handle:
+            return identity(directory_stat(handle))
+    return identity(root.stat())
+
+
+def windows_content(path):
+    try:
+        with artifact(path) as item, item.open() as stream:
+            before = file_stat(stream.fileno())
+            digest = hashlib.file_digest(stream, "sha256")
+            return before, item.verify(stream), digest
+    except FileNotFoundError:
+        return None
+
+
 def workspace_fingerprint(project):
     return workspace_snapshot(project).state_id
 
 
 def workspace_snapshot(project):
     root = project_root(project)
+    if WINDOWS:
+        with directory(root, None) as handle:
+            return snapshot_root(root, identity(directory_stat(handle)))
+    return snapshot_root(root, checkout_identity(root))
 
-    root_identity = identity(root.stat())
+
+def snapshot_root(root, root_identity):
     head = git(root, "rev-parse", "--verify", "HEAD")
     index = supported_index(root)
 
@@ -110,6 +137,7 @@ def workspace_snapshot(project):
     include(head)
     include(index)
 
+    seen_windows_paths = set()
     for raw_name in sorted(set(names.split(b"\0"))):
         if not raw_name:
             continue
@@ -119,29 +147,31 @@ def workspace_snapshot(project):
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError("Invalid repository path")
 
-        path = root
-
-        for part in relative.parts:
-            path = path / part
-
-            if path.is_symlink():
-                raise ValueError("Symbolic link unsupported")
-
         include(raw_name)
-
-        if not path.exists():
-            include(b"missing")
-            continue
-
-        metadata = path.stat()
-
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError("Unsupported workspace file type")
-
-        with path.open("rb") as stream:
-            before = os.fstat(stream.fileno())
-            content = hashlib.file_digest(stream, "sha256")
-            after = os.fstat(stream.fileno())
+        if WINDOWS:
+            if relative in seen_windows_paths:
+                raise ValueError("Case-aliased Git paths are unsupported on Windows")
+            seen_windows_paths.add(relative)
+            entry = windows_content(root / relative)
+            if entry is None:
+                include(b"missing")
+                continue
+            before, after, content = entry
+        else:
+            path = root
+            for part in relative.parts:
+                path = path / part
+                if path.is_symlink():
+                    raise ValueError("Symbolic link unsupported")
+            if not path.exists():
+                include(b"missing")
+                continue
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise ValueError("Unsupported workspace file type")
+            with path.open("rb") as stream:
+                before = os.fstat(stream.fileno())
+                content = hashlib.file_digest(stream, "sha256")
+                after = os.fstat(stream.fileno())
 
         if (
             before.st_size != after.st_size
@@ -157,7 +187,7 @@ def workspace_snapshot(project):
 
         include(content.digest())
 
-    if identity(root.stat()) != root_identity:
+    if checkout_identity(root) != root_identity:
         raise ValueError("Project directory changed during fingerprinting")
     return WorkspaceSnapshot(
         root, head.decode("ascii").strip(), digest.hexdigest(), root_identity

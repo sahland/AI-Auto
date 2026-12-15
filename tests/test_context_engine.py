@@ -4,6 +4,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_context_efficiency
+from core.platform_support import WINDOWS
+
+POSIX_PARSER_REASON = "Optional external TS/C#/Kotlin parser helpers target POSIX/macOS toolchains; explicit --lines and Python/Markdown navigation remain active"
 
 
 class ContextEngineTests(unittest.TestCase):
@@ -45,6 +48,7 @@ class ContextEngineTests(unittest.TestCase):
         self.assertEqual(result["navigation"], "explicit_lines")
         self.assertIn("outside", result["excluded"])
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_typescript_overloads_annotations_generic_and_exact_emoji_offsets(self):
         text = (
             "// class Fake {}\n"
@@ -76,6 +80,7 @@ class ContextEngineTests(unittest.TestCase):
         self.assertEqual(file.read_bytes()[opening["start_byte"]:opening["end_byte"]][:7], b"@sealed")
         self.assertTrue(any(e["end_line"] - e["start_line"] >= 2 for e in overloads))
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_typescript_tsx_javascript_and_jsx(self):
         examples = {"card.tsx": "export const Card = <T,>({value}: {value:T}) => <div>{String(value)}</div>;\n",
                     "panel.jsx": "export function Panel(props) { return <article>{props.name}</article>; }\n",
@@ -90,6 +95,7 @@ class ContextEngineTests(unittest.TestCase):
             self.assertEqual(section["text"].encode(), text[section["start_byte"]:section["end_byte"]])
             self.assertEqual(section["symbols"], [query[result["file"]]])
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_roslyn_namespace_attributes_and_nested_declarations(self):
         path = self.project / "Ledger.cs"
         path.write_text(
@@ -113,6 +119,7 @@ class ContextEngineTests(unittest.TestCase):
         self.assertEqual(sum(item["name"] == "Accounts.Ledger.Write" for item in self.entries(result)), 2)
         self.assertTrue(result["sections"][0]["text"].startswith('[System.Obsolete("🎯")]'))
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_kotlin_psi_package_nested_types_overloads_and_unicode(self):
         path = self.project / "Ledger.kt"
         path.write_text(
@@ -133,6 +140,7 @@ class ContextEngineTests(unittest.TestCase):
         self.assertEqual(sum(item["name"] == "billing.Ledger.constructor" for item in entries), 2)
         self.assertTrue(result["sections"][0]["text"].startswith('@Deprecated("🎯 class Fake")'))
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_malformed_and_unsupported_constructs_require_explicit_fallback(self):
         for path, broken in (("bad.ts", "export function bad("), ("Bad.cs", "class Bad { void M("),
                              ("Bad.kt", "class Bad { fun m(")):
@@ -183,6 +191,7 @@ class ContextEngineTests(unittest.TestCase):
         self.assertNotEqual(first["sha256"], next_result["sha256"])
         self.assertIn("return 2", next_result["sections"][0]["text"])
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_optional_parser_ignores_checkout_temporary_directory(self):
         from core.context import syntax
 
@@ -192,6 +201,7 @@ class ContextEngineTests(unittest.TestCase):
             ], self.project)[0]["entries"])
         self.assertEqual({path.name for path in self.project.iterdir()}, {".git"})
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_csharp_conditional_source_requires_explicit_fallback(self):
         (self.project / "Switch.cs").write_text(
             "#if PROD\nclass Ledger { int Limit => 100; }\n#else\nclass Ledger { int Limit => 1; }\n#endif\n"
@@ -201,6 +211,7 @@ class ContextEngineTests(unittest.TestCase):
         self.assertIn("Limit => 100", text)
         self.assertIn("Limit => 1", text)
 
+    @unittest.skipIf(WINDOWS, POSIX_PARSER_REASON)
     def test_amplifying_qualification_exceeds_parser_bound(self):
         (self.project / "big.ts").write_text("namespace " + ("Abc" * 250) + " { export interface Thing {} }\n")
         error = self.inspect("--outline", "big.ts", code=2)
@@ -256,7 +267,7 @@ class LifecycleContextTests(unittest.TestCase):
         self.assertEqual(less["sources"], compact["sources"])
         blocked = task("context", "--scope", ".", *self.options, *known, "--budget", 100, code=2)
         self.assertIn("Byte budget", blocked["reason"])
-        (self.project / "AGENTS.md").write_text("Changed instruction.\n")
+        (self.project / "AGENTS.md").write_text("Changed instruction.\n", encoding="utf-8", newline="\n")
         changed = task("context", "--scope", ".", *self.options, *known, "--budget", 8192)
         self.assertEqual(changed["instructions"]["AGENTS.md"], "Changed instruction.\n")
 

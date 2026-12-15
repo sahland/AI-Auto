@@ -1,4 +1,4 @@
-"""Open local verification artifacts relative to verified POSIX directories."""
+"""Open local verification artifacts relative to verified directories."""
 
 import os
 import stat
@@ -8,12 +8,19 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.platform_support import WINDOWS, directory_stat, file_stat
+
+if WINDOWS:
+    from core import windows_fs
+
 
 def identity(metadata):
     return metadata.st_dev, metadata.st_ino
 
 
 def artifact_path(path):
+    if WINDOWS:
+        return windows_fs.checked_path(path)
     path = Path(path).expanduser().absolute()
     if path.anchor != "/" or ".." in path.parts or len(path.parts) < 2:
         raise ValueError("Expected an absolute artifact path without parent traversal")
@@ -29,6 +36,10 @@ def artifact_path(path):
 
 @contextmanager
 def directory(path, excluded, *, create=False):
+    if WINDOWS:
+        with windows_fs.directory(path, excluded, create=create) as directory_handle:
+            yield directory_handle
+        return
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags)
     try:
@@ -55,10 +66,12 @@ def directory(path, excluded, *, create=False):
 @dataclass(frozen=True)
 class Artifact:
     path: Path
-    parent_fd: int
+    parent_fd: object
     excluded: tuple[int, int] | None
 
     def metadata(self):
+        if WINDOWS:
+            return windows_fs.file_metadata(self.parent_fd, self.path.name)
         return os.stat(self.path.name, dir_fd=self.parent_fd, follow_symlinks=False)
 
     def require_absent(self):
@@ -70,10 +83,10 @@ class Artifact:
 
     def verify(self, stream=None):
         with directory(self.path.parent, self.excluded) as fd:
-            if identity(os.fstat(fd)) != identity(os.fstat(self.parent_fd)):
+            if identity(directory_stat(fd)) != identity(directory_stat(self.parent_fd)):
                 raise ValueError("Evidence directory was replaced")
         if stream is not None:
-            opened = os.fstat(stream.fileno())
+            opened = file_stat(stream.fileno())
             named = self.metadata()
             if (
                 not stat.S_ISREG(opened.st_mode)
@@ -84,15 +97,20 @@ class Artifact:
             return opened
 
     @contextmanager
-    def open(self, *, create=False, verify_on_close=True):
+    def open(self, *, create=False, verify_on_close=True, writable=False):
         self.verify()
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK
-        if create:
-            flags |= os.O_RDWR | os.O_CREAT | os.O_EXCL
-        fd = os.open(self.path.name, flags, 0o600, dir_fd=self.parent_fd)
-        with os.fdopen(fd, "w+b" if create else "rb") as stream:
+        if WINDOWS:
+            fd = windows_fs.open_file(self.parent_fd, self.path.name, create=create, writable=writable)
+        else:
+            flags = os.O_NOFOLLOW | os.O_NONBLOCK
+            if create:
+                flags |= os.O_RDWR | os.O_CREAT | os.O_EXCL
+            fd = os.open(self.path.name, flags, 0o600, dir_fd=self.parent_fd)
+        mode = "w+b" if create else "r+b" if writable and WINDOWS else "rb"
+        with os.fdopen(fd, mode) as stream:
             self.verify(stream)
-            os.set_blocking(fd, True)
+            if not WINDOWS:
+                os.set_blocking(fd, True)
             yield stream
             if verify_on_close:
                 self.verify(stream)

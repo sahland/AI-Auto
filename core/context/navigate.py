@@ -14,8 +14,9 @@ from pathlib import Path
 
 from core.context import syntax
 from core.context.memory import concise, encode, open_source, relative
+from core.platform_support import file_stat
 from core.quality.artifacts import identity
-from core.quality.fingerprint import project_root
+from core.quality.fingerprint import checkout_identity, project_root
 
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -53,7 +54,7 @@ def source_path(value):
 def read_text(project, file_path):
     rel = source_path(file_path)
     with open_source(project, rel) as stream:
-        file_id = identity(os.fstat(stream.fileno()))
+        file_id = identity(file_stat(stream.fileno()))
         data = stream.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
             raise ValueError("Source file exceeds maximum inspectable size")
@@ -459,7 +460,7 @@ def add_source_options(parser):
 def inspect_command(args):
     try:
         root = project_root(args.project)
-        project = {"project": str(root), "root_identity": list(identity(root.stat()))}
+        project = {"project": str(root), "root_identity": list(checkout_identity(root))}
         if requested_sources(args):
             if args.file is not None or args.symbol:
                 raise ValueError("Use either --file/--symbol or explicit --outline/--select/--lines")

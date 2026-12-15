@@ -389,10 +389,10 @@ class AntigravityTaskAttributionTests(unittest.TestCase):
             import hashlib
             from adapters.codex.task_execution import coordination_root
             from core.context.memory import encode
-            from core.quality.artifacts import identity
+            from core.quality.fingerprint import checkout_identity
             econ3 = json.loads(run_env(*tb3, "economics").stdout)
             claim_ref = econ3["implementation_attempts"][0]["binding_ref"]
-            ns = hashlib.sha256(encode({"root_identity": list(identity(project.stat()))})).hexdigest()
+            ns = hashlib.sha256(encode({"root_identity": list(checkout_identity(project))})).hexdigest()
             target_claim = coordination_root() / ns / f"ag-telemetry-{claim_ref}.json"
             self.assertTrue(target_claim.is_file())
             self.addCleanup(target_claim.unlink, missing_ok=True)

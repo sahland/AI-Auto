@@ -9,11 +9,12 @@ from contextlib import nullcontext
 
 from pathlib import Path
 
+from core.platform_support import HANDLED_SIGNALS, WINDOWS
 from core.quality.collector import Cancellation, CheckCancelled, collect
 from core.quality.receipt import DEFAULT_TIMEOUT, parse_timeout
 
 
-def main(*, streaming=False, standalone=False):
+def main(*, streaming=False, standalone=False, argv=None):
     parser = argparse.ArgumentParser(
         description="Run a trusted deterministic verification command."
     )
@@ -29,7 +30,7 @@ def main(*, streaming=False, standalone=False):
         parser.add_argument("--task-store", type=Path, action=SetOnce)
         parser.add_argument("--confirm-legacy-state", action=SetOnce)
     parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     command = args.command
     if command and command[0] == "--":
@@ -53,16 +54,18 @@ def main(*, streaming=False, standalone=False):
 
     cancellation = Cancellation()
     previous = {signum: signal.signal(signum, cancellation.request)
-                for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+                for signum in HANDLED_SIGNALS}
     output_fd = None
     try:
         if streaming:
             print("Check:", args.check_id, flush=True)
             print("Project:", args.project, flush=True)
             print("Evidence log:", args.log, flush=True)
+            sys.stdout.flush()
             output_fd = sys.stdout.fileno()
-            blocking = os.get_blocking(output_fd)
-            os.set_blocking(output_fd, False)
+            if not WINDOWS:
+                blocking = os.get_blocking(output_fd)
+                os.set_blocking(output_fd, False)
         try:
             with guard as (expected_state, verify_custody):
                 result = collect(
@@ -72,7 +75,7 @@ def main(*, streaming=False, standalone=False):
                     expected_state=expected_state, verify_custody=verify_custody,
                 )
         finally:
-            if output_fd is not None:
+            if output_fd is not None and not WINDOWS:
                 os.set_blocking(output_fd, blocking)
     except (CheckCancelled, OSError, ValueError, TypeError, RuntimeError,
             subprocess.SubprocessError) as error:

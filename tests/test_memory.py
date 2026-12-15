@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from core.context import memory
 from core.context.memory import add_memory_command, memory_command
+from core.platform_support import WINDOWS
 
 
 class MemoryTests(unittest.TestCase):
@@ -27,7 +28,7 @@ class MemoryTests(unittest.TestCase):
         project.mkdir()
         subprocess.run(["git", "init", "-q", str(project)], check=True)
         (project / "src").mkdir()
-        (project / "src/API.md").write_text("Stable API\n")
+        (project / "src/API.md").write_text("Stable API\n", encoding="utf-8", newline="\n")
         return project
 
     def command(self, action, *args, project=None, store=None, code=0):
@@ -107,6 +108,7 @@ class MemoryTests(unittest.TestCase):
         path.write_text('{"id":"api","id":"api"}')
         self.command("validate", code=2)
 
+    @unittest.skipIf(WINDOWS, "Uses POSIX os.mkfifo; Windows reparse/hard-link/ADS rejection is verified in qualify-windows.ps1")
     def test_unsafe_sources_and_nested_store(self):
         outside = self.root / "outside"
         outside.write_text("outside")
@@ -128,8 +130,8 @@ class MemoryTests(unittest.TestCase):
     def test_matching_scope_order_and_complete_byte_budget(self):
         self.approve("z", self.candidate("z"))
         self.approve("a", self.candidate("a", "--statement", "API responses keep a verified contract."))
-        (self.project / "AGENTS.md").write_text("Global mandatory — café\n")
-        (self.project / "src/AGENTS.md").write_text("Module mandatory\n")
+        (self.project / "AGENTS.md").write_text("Global mandatory — café\n", encoding="utf-8", newline="\n")
+        (self.project / "src/AGENTS.md").write_text("Module mandatory\n", encoding="utf-8", newline="\n")
         full, raw = self.retrieve("--tag", "API")
         self.assertEqual(raw, self.retrieve("--tag", "API")[1])
         self.assertEqual([record["id"] for record in full["records"]], ["a", "z"])
@@ -269,6 +271,7 @@ class MemoryTests(unittest.TestCase):
         namespace.mkdir(mode=0o700)
         return retired
 
+    @unittest.skipIf(WINDOWS, "POSIX open-directory rename; Windows directory guards deny delete/rename sharing while open")
     def test_store_rotation_before_commit_leaves_retired_directory_untouched(self):
         expected = self.candidate()
         original = os.fsync
@@ -288,6 +291,7 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in retired.iterdir()}, entries)
         self.assertEqual(list(next(self.store.iterdir()).iterdir()), [])
 
+    @unittest.skipIf(WINDOWS, "POSIX open-directory rename; Windows directory guards deny delete/rename sharing while open")
     def test_store_rotation_after_commit_keeps_success(self):
         expected = self.candidate()
         original = os.replace

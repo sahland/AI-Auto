@@ -176,10 +176,12 @@ class InteractiveLifecycleTests(unittest.TestCase):
     def setUp(self):
         from test_task import TaskTests
 
+        import sys
+
         self.fixture = TaskTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
-        self.fixture.command = ["python3", "-c", "print('ok')"]
+        self.fixture.command = [sys.executable, "-c", "print('ok')"]
         data = json.loads(self.fixture.contract.read_bytes())
         data["checks"] = {"tests": self.fixture.command}
         self.fixture.contract.write_text(json.dumps(data))

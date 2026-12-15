@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from core.platform_support import WINDOWS
 from adapters.codex.execution import (
     build_command,
     execute,
@@ -102,6 +103,7 @@ class NativeExecutionTests(unittest.TestCase):
 
             self.assertNotIn("OPENAI_API_KEY", env)
 
+    @unittest.skipIf(WINDOWS, "POSIX SIGHUP process-group signaling; Windows cancellation is verified in qualify-windows.ps1")
     def test_signal_after_real_process_creation_reaps_child_and_restores_handlers(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig), tempfile.TemporaryDirectory() as tmp:
@@ -144,6 +146,7 @@ class NativeExecutionTests(unittest.TestCase):
                 for item, handler in previous.items():
                     self.assertEqual(signal.getsignal(item), handler)
 
+    @unittest.skipIf(WINDOWS, "POSIX SIGKILL process-group reaping; Windows Job Object timeout is verified in qualify-windows.ps1")
     def test_native_timeout_terminates_and_reaps_local_child(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

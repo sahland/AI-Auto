@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from adapters.codex.runtime import resolve_binary
+from core.platform_support import HANDLED_SIGNALS, WINDOWS
 from core.quality.fingerprint import project_root
 
 
@@ -97,6 +98,10 @@ def isolated_environment(home):
         "GIT_CONFIG_NOSYSTEM": "1",
     })
 
+    if WINDOWS:
+        env.update({key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ})
+        env["USERPROFILE"] = str(home)
+
     return env
 
 
@@ -122,12 +127,24 @@ def execute(
     root = project_root(project)
     env = isolated_environment(home)
 
-    directory = Path(run_directory).expanduser().resolve()
+    if WINDOWS:
+        from core.quality.artifacts import artifact_path
+
+        directory = artifact_path(run_directory)
+    else:
+        directory = Path(run_directory).expanduser().resolve()
 
     if directory.is_relative_to(root):
         raise ValueError("Run artifacts must be outside workspace")
 
-    directory.mkdir(mode=0o700, exist_ok=False)
+    if WINDOWS:
+        from core.windows_fs import create_directory, directory as guarded_directory
+        from core.quality.fingerprint import checkout_identity
+
+        with guarded_directory(directory.parent, checkout_identity(root)) as parent:
+            create_directory(parent, directory.name)
+    else:
+        directory.mkdir(mode=0o700, exist_ok=False)
 
     events = directory / "events.jsonl"
     diagnostics = directory / "stderr.log"
@@ -153,8 +170,29 @@ def execute(
     previous = {}
     process = None
     try:
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for signum in HANDLED_SIGNALS:
             previous[signum] = signal.signal(signum, cancel)
+        if WINDOWS:
+            from contextlib import ExitStack
+            from tempfile import TemporaryFile
+
+            from core.quality.artifacts import artifact
+            from core.windows_process import execute as execute_windows
+
+            def check_cancelled():
+                if pending is not None:
+                    raise KeyboardInterrupt
+
+            with ExitStack() as stack:
+                stdout = stack.enter_context(stack.enter_context(artifact(events, checkout_identity(root))).open(create=True))
+                stderr = stack.enter_context(stack.enter_context(artifact(diagnostics, checkout_identity(root))).open(create=True))
+                stdin = stack.enter_context(TemporaryFile(dir=directory))
+                stdin.write(prompt.encode("utf-8"))
+                stdin.seek(0)
+                code, result = execute_windows(command, root, stdin, stdout, stderr, timeout, check_cancelled, env)
+                status = {"PASS": "PROCESS_COMPLETED", "TIMEOUT": "TIMEOUT"}.get(result, "PROCESS_FAILED")
+                check_cancelled()
+            return NativeResult(status, code, time.monotonic() - started, events, diagnostics, final_message)
         with (
             events.open("xb") as stdout,
             diagnostics.open("xb") as stderr,

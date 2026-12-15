@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from core.platform_support import WINDOWS, directory_stat
 from core.quality.artifacts import artifact, identity
 from core.quality.contract import load_contract
 from core.quality.fingerprint import FINGERPRINT_VERSION, workspace_snapshot
@@ -94,6 +95,33 @@ def drain_output(log_fd, output_fd, offset):
 
 
 def execute(argv, root, stream, timeout, output_fd, cancellation):
+    if WINDOWS:
+        from core.windows_process import execute as execute_windows
+
+        try:
+            with open(os.devnull, "rb") as stdin:
+                code, status = execute_windows(
+                    argv, root, stdin, stream, stream, timeout, cancellation.check,
+                )
+        except (OSError, ValueError):
+            return None, "INCOMPLETE", "Windows verification command could not execute"
+        messages = {
+            "PASS": "Verification completed", "FAIL": "Verification completed",
+            "TIMEOUT": "Verification timed out",
+            "INCOMPLETE": "Verification left managed descendants",
+        }
+        # The complete log is written by the job. Display it after the job closes.
+        if output_fd is not None:
+            stream.seek(0)
+            while chunk := stream.read(65536):
+                cancellation.check()
+                pending = memoryview(chunk)
+                while pending:
+                    written = os.write(output_fd, pending)
+                    if not written:
+                        raise OSError("Verification output could not be displayed")
+                    pending = pending[written:]
+        return code, status, messages[status]
     cancellation.check()
     deadline = time.monotonic() + timeout
     try:
@@ -193,9 +221,7 @@ def collect(
         if receipt_path is not None:
             receipt = stack.enter_context(artifact(receipt_path, before.root_identity))
             receipt.require_absent()
-            if receipt.path.name == log.path.name and os.path.samestat(
-                os.fstat(receipt.parent_fd), os.fstat(log.parent_fd)
-            ):
+            if receipt.path.name == log.path.name and identity(directory_stat(receipt.parent_fd)) == identity(directory_stat(log.parent_fd)):
                 raise ValueError("Receipt and log paths must differ")
 
         stream = stack.enter_context(log.open(create=True))

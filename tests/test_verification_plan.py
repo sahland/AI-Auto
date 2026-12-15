@@ -1,7 +1,9 @@
 import json
+import sys
 import unittest
 
 import test_workflow_drive
+from core.platform_support import WINDOWS
 
 
 class VerificationPlanTests(unittest.TestCase):
@@ -58,7 +60,7 @@ class VerificationPlanTests(unittest.TestCase):
                             "gone/nested.txt": "remove", ".gitignore": "ignored.bin\n"}.items():
             path = project / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(value)
+            path.write_text(value, encoding="utf-8", newline="\n")
         def git(*args):
             subprocess.run(["git", "-C", str(project), *args], check=True)
 
@@ -133,7 +135,7 @@ class VerificationPlanTests(unittest.TestCase):
 
         recorded.write_bytes(original)
         contract = json.loads(self.fixture.contract.read_bytes())
-        contract["checks"]["alpha"] = ["/usr/bin/false"]
+        contract["checks"]["alpha"] = [sys.executable, "-c", "raise SystemExit(1)"]
         self.fixture.contract.write_text(json.dumps(contract))
         blocked = self.fixture.task("verification-plan", code=2)
         self.assertIn("changed contract", blocked["reason"])
@@ -153,6 +155,7 @@ class VerificationPlanTests(unittest.TestCase):
         self.assertEqual(result["impact"]["diagnostic_suggestions"], [])
         self.assertEqual(result["remaining_mandatory"], ["alpha", "beta", "gamma"])
 
+    @unittest.skipIf(WINDOWS, "Windows directory guards deny delete/rename sharing while open, preventing lock-directory displacement at the OS level")
     def test_displaced_checkout_lock_fails_closed_before_plan_output(self):
         from unittest.mock import patch
         from adapters.codex.task_execution import checkout_execution, set_pending

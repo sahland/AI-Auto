@@ -13,6 +13,9 @@ from uuid import uuid4
 
 from core.context import memory
 from core.execution import task
+from core.platform_support import (WINDOWS, create_file, directory_stat, list_directory,
+                                   remove_file, require_private, require_private_file,
+                                   require_user_controlled)
 from core.quality.artifacts import Artifact, artifact, artifact_path, directory, identity
 from core.quality.contract import load_contract, load_review
 from core.quality.fingerprint import git, workspace_snapshot
@@ -63,7 +66,11 @@ def optional_object(path, excluded=None, *, private=False):
     try:
         with artifact(path, excluded) as item, item.open() as stream:
             metadata = item.verify(stream)
-            if (metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o600
+            if WINDOWS:
+                require_private_file(stream.fileno())
+                if private:
+                    require_private(item.parent_fd)
+            elif (metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o600
                     or (private and (os.fstat(item.parent_fd).st_uid != os.geteuid()
                                      or os.fstat(item.parent_fd).st_mode & 0o077))):
                 raise ValueError("Identity files must be private and user-owned")
@@ -128,9 +135,8 @@ def orphan_marker(current):
 def admin_directory(current):
     path = git_directory(current)
     with directory(path, None) as fd:
-        metadata = os.fstat(fd)
-        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022:
-            raise ValueError("Git administrative directory is not controlled by this user")
+        metadata = directory_stat(fd)
+        require_user_controlled(fd)
         return path, list(identity(metadata))
 
 
@@ -188,7 +194,7 @@ def publish_marker(path, value):
     with artifact(path) as destination:
         fd = destination.parent_fd
         temporary = ".aiauto-identity-" + uuid4().hex
-        created = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
+        created = create_file(fd, temporary, 0o600)
         try:
             with os.fdopen(created, "wb") as stream:
                 stream.write(memory.encode(value) + b"\n")
@@ -198,7 +204,7 @@ def publish_marker(path, value):
             publish_new(fd, temporary, path.name)
         finally:
             with suppress(FileNotFoundError):
-                os.unlink(temporary, dir_fd=fd)
+                remove_file(fd, temporary)
 
 
 def open_catalog(current):
@@ -286,7 +292,7 @@ def match_receipt(entry, current, previous, contract):
 def historical_tasks(store, current, previous):
     lock, stream = store
     records, risks = [], []
-    for name in sorted(os.listdir(lock.parent_fd)):
+    for name in sorted(list_directory(lock.parent_fd)):
         if not re.fullmatch(r"[a-f0-9]{64}\.json", name):
             continue
         location = Artifact(lock.path.parent / name, lock.parent_fd, current.root_identity)

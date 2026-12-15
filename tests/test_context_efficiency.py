@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from core.context import navigate
-from core.quality.artifacts import identity
+from core.quality.fingerprint import checkout_identity
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +32,7 @@ class ContextNavigationTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.project)], check=True)
         self.proj_key = {
             "project": str(self.project),
-            "root_identity": list(identity(self.project.stat())),
+            "root_identity": list(checkout_identity(self.project)),
         }
 
     def test_python_outline_and_deduplicated_symbol_extract(self):
@@ -92,7 +92,7 @@ class ContextNavigationTests(unittest.TestCase):
         outside = self.root / "secret.py"
         outside.write_text("SECRET = 1\n", encoding="utf-8")
         (self.project / "link.py").symlink_to(outside)
-        (self.project / "ok.py").write_text("def keep():\n    return 1\n", encoding="utf-8")
+        (self.project / "ok.py").write_text("def keep():\n    return 1\n", encoding="utf-8", newline="\n")
 
         for bad in ("link.py", "../secret.py", ".git/config"):
             proc = run_cli("inspect", "--project", str(self.project), "--file", bad)
@@ -205,7 +205,7 @@ class MemoryContextEfficiencyTests(unittest.TestCase):
         self.assertLess(len(second_proc.stdout), len(first_proc.stdout) - 600)
 
         # Modifying AGENTS.md by 1 byte forces full re-emission of AGENTS.md while keeping GEMINI.md deduped.
-        agents.write_text("Mandatory security rule: " + ("S" * 400) + "!\n", encoding="utf-8")
+        agents.write_text("Mandatory security rule: " + ("S" * 400) + "!\n", encoding="utf-8", newline="\n")
         third_proc = run_cli(
             "memory", "--project", str(self.project), "--store", str(self.store),
             "retrieve", "--scope", "src", "--tag", "auth", "--instruction", "GEMINI.md",
@@ -246,7 +246,7 @@ class MemoryContextEfficiencyTests(unittest.TestCase):
 
 class ReplayMeasurementTests(unittest.TestCase):
     def test_replay_multi_read_targets_reduces_reads_and_bytes_with_full_coverage(self):
-        proj_key = {"project": str(ROOT), "root_identity": list(identity(ROOT.stat()))}
+        proj_key = {"project": str(ROOT), "root_identity": list(checkout_identity(ROOT))}
         # Targets that required multiple chunked/overlapping reads in the baseline review session.
         replay_cases = [
             ("adapters/codex/task_execution.py", 3, ["checkout_execution", "upgrade_checkout", "run_locked", "host_verification"]),
@@ -301,7 +301,7 @@ class ReplayMeasurementTests(unittest.TestCase):
                 "nested usage\n",
                 encoding="utf-8",
             )
-            proj_key = {"project": str(project), "root_identity": list(identity(project.stat()))}
+            proj_key = {"project": str(project), "root_identity": list(checkout_identity(project))}
 
             # Duplicate Python property/setter raises Ambiguous; @line disambiguates.
             with self.assertRaisesRegex(ValueError, "Ambiguous"):

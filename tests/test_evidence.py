@@ -1,6 +1,6 @@
-import fcntl
 import io
 import json
+import os
 import signal
 import time
 import subprocess
@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import aiauto
+
+from core.platform_support import WINDOWS, lock_exclusive
 
 from core.quality.fingerprint import workspace_fingerprint, workspace_snapshot
 from core.quality.receipt import validate_receipt
@@ -250,9 +252,11 @@ class EvidenceTests(unittest.TestCase):
         ready = self.base / "ready"
         lock = self.base / "child.lock"
         child = (
-            "import fcntl, pathlib, time;"
-            f"f = open({str(lock)!r}, 'w');"
-            "fcntl.flock(f, fcntl.LOCK_EX);"
+            "import pathlib, sys, time;"
+            f"sys.path.insert(0, {str(ROOT)!r});"
+            "from core.platform_support import lock_exclusive;"
+            f"f = open({str(lock)!r}, 'wb');"
+            "lock_exclusive(f, False);"
             f"pathlib.Path({str(ready)!r}).touch();"
             "time.sleep(60)"
         )
@@ -267,10 +271,10 @@ class EvidenceTests(unittest.TestCase):
 
     def assert_child_terminated(self, lock):
         deadline = time.monotonic() + 5
-        with lock.open("rb") as stream:
+        with lock.open("r+b" if WINDOWS else "rb") as stream:
             while True:
                 try:
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_exclusive(stream, True)
                     return
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
@@ -295,20 +299,23 @@ class EvidenceTests(unittest.TestCase):
 
     def test_streaming_bridge_interrupt_cancels_managed_child(self):
         command, ready, lock = self.descendant_command(wait_for_leader=True)
+        kwargs = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
+        interrupt = signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT
+        expected_code = 128 + (signal.SIGBREAK if WINDOWS else signal.SIGINT)
         with subprocess.Popen([
             sys.executable, "-m", "aiauto_local",
             "--project", str(self.root), "--check-id", "tests",
             "--log", str(self.log), "--receipt", str(self.receipt),
             "--timeout", "10", "--", sys.executable, "-c", command,
-        ], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        ], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs) as process:
             deadline = time.monotonic() + 5
             while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                process.send_signal(interrupt)
             _, stderr = process.communicate(timeout=10)
             self.assertTrue(ready.exists(), stderr)
-            self.assertEqual(process.returncode, 130, stderr)
+            self.assertEqual(process.returncode, expected_code, stderr)
         self.assert_child_terminated(lock)
         self.assertFalse(self.receipt.exists())
 

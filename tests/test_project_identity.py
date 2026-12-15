@@ -129,12 +129,13 @@ class ProjectIdentityTests(unittest.TestCase):
 
     def create_task(self, fixture, name):
         import json
+        import sys
 
         store = self.base / ("tasks-" + name)
         contract = self.base / (name + "-contract.json")
         data = json.loads(fixture.contract.read_bytes())
         data["project"], data["task_id"] = str(self.root), name
-        data["checks"] = {"tests": ["/usr/bin/true"]}
+        data["checks"] = {"tests": [sys.executable, "-c", "pass"]}
         contract.write_text(json.dumps(data))
         fixture.task_args = lambda *a, **k: ["task", "--project", self.root, "--id", name, "--store", store, *a]
         fixture.task("start", "--contract", contract, "--implementer-id", "fixture")
@@ -323,10 +324,13 @@ class ProjectIdentityTests(unittest.TestCase):
         projects.register(self.snapshot, (store,), ())
         fixture.task("advance", "--complete", "INSPECT", "--interactive", "start", code=2)
         closed = fixture.task("advance", "--complete", "IMPLEMENT", "--register-check", "tests", code=2)
+        import sys
+        from test_workflow_drive import parse_host_command
+
         handoff = closed["verification"]
-        argv = shlex.split(handoff["command"])
+        argv = parse_host_command(handoff["command"])
         contract = argv[argv.index("--contract") + 1]
-        collect(self.root, "tests", ("/usr/bin/true",), handoff["log"], handoff["timeout_seconds"],
+        collect(self.root, "tests", (sys.executable, "-c", "pass"), handoff["log"], handoff["timeout_seconds"],
                 receipt_path=handoff["receipt"], contract_path=contract, attempt_id=handoff["attempt_id"],
                 expected_state=handoff["registration_state"])
         dev, ino = self.snapshot.root_identity

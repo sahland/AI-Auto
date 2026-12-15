@@ -9,6 +9,7 @@ import sys
 from contextlib import suppress
 from uuid import uuid4
 
+from core.platform_support import WINDOWS, create_file, remove_file, replace_file
 from core.quality.artifacts import Artifact, directory
 from core.quality.fingerprint import project_root as git_root
 from pathlib import Path
@@ -112,6 +113,8 @@ def verify_installed(root, receipt):
 
 
 def deploy(project, apply=False):
+    if WINDOWS:
+        raise ValueError("The auxiliary deployment bundle is unsupported on native Windows")
     root = project_root(project)
     receipt_path = checked_path(root, RECEIPT)
 
@@ -184,6 +187,8 @@ def deploy(project, apply=False):
 
 
 def rollback(project, apply=False):
+    if WINDOWS:
+        raise ValueError("The auxiliary deployment bundle is unsupported on native Windows")
     root = project_root(project)
     receipt_path = checked_path(root, RECEIPT)
 
@@ -216,6 +221,11 @@ def rollback(project, apply=False):
 
 def publish_new(fd, source, destination):
     # Python's rename/replace can overwrite an existing destination.
+    if WINDOWS:
+        from core.windows_fs import replace_file as windows_replace
+
+        windows_replace(fd, source, destination, exclusive=True)
+        return
     if sys.platform == "darwin":
         symbol, flags = "renameatx_np", 0x4  # RENAME_EXCL
     elif sys.platform == "linux":
@@ -236,8 +246,11 @@ def publish_new(fd, source, destination):
 def install_work(project, *, replace=False):
     root = git_root(project)
     destination = root / ".agents/skills/aiauto-work"
+    skill = (ROOT / "core/skills/aiauto-work/SKILL.md").read_bytes()
+    if WINDOWS:
+        skill = skill.replace(b"`python3 -m aiauto`", b"`py -3 -m aiauto`")
     desired = {
-        "SKILL.md": (ROOT / "core/skills/aiauto-work/SKILL.md").read_bytes(),
+        "SKILL.md": skill,
         "controller-root": (str(ROOT) + "\n").encode(),
     }
     with directory(destination, None, create=True) as fd:
@@ -262,7 +275,7 @@ def install_work(project, *, replace=False):
             item = Artifact(destination / name, fd, None)
             item.verify()
             temporary = f".{uuid4().hex}.tmp"
-            handle = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644, dir_fd=fd)
+            handle = create_file(fd, temporary, 0o644)
             try:
                 with os.fdopen(handle, "wb") as stream:
                     stream.write(content)
@@ -271,10 +284,10 @@ def install_work(project, *, replace=False):
                     with item.open() as stream:
                         if stream.read() != existing[name]:
                             raise ValueError("Work skill changed during installation")
-                    os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
+                    replace_file(fd, temporary, name)
                 else:
                     publish_new(fd, temporary, name)
             finally:
                 with suppress(FileNotFoundError):
-                    os.unlink(temporary, dir_fd=fd)
+                    remove_file(fd, temporary)
     return {"status": "REPLACED" if differs else "INSTALLED"}

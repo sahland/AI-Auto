@@ -5,6 +5,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import test_interactive_attribution
+from core.platform_support import WINDOWS
 import test_knowledge_lifecycle
 import test_project_identity
 
@@ -60,6 +61,7 @@ class ReleaseIntegrationTests(unittest.TestCase):
         self.assertEqual(len(fixture.task.task("status")["attempts"]), 3)
         self.assertEqual(fixture.memory("pending")["candidates"][0]["id"], final["knowledge"]["id"])
 
+    @unittest.skipIf(WINDOWS, "Windows directory guards deny delete/rename sharing while open, preventing lock-directory displacement at the OS level")
     def test_batch_checks_custody_before_starting_the_next_check(self):
         import test_workflow_drive
         from adapters.codex.task_execution import checkout_execution, set_pending
@@ -109,6 +111,7 @@ class ReleaseIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity changed"):
             project_identity.require_current(moved)
 
+    @unittest.skipIf(WINDOWS, "Windows directory guards deny delete/rename sharing while open, preventing lock-directory displacement at the OS level")
     def test_loss_of_custody_before_publication_yields_no_passing_receipt(self):
         import test_workflow_drive
         from adapters.codex.task_execution import checkout_execution, set_pending

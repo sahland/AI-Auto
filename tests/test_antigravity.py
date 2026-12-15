@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -15,10 +16,19 @@ from adapters.antigravity.runtime import (
     parse_version,
     resolve_binary,
 )
+from core.platform_support import WINDOWS, decode_windows_handoff
 from core.routing.router import TaskAssessment
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def parse_host_command(command):
+    if WINDOWS:
+        match = re.search(r"--windows-handoff '([^']+)'$", command)
+        if match:
+            return [sys.executable, str(ROOT / "aiauto_local.py"), *decode_windows_handoff(match[1])]
+    return shlex.split(command)
 
 
 def run_cli(*args, env=None):
@@ -93,6 +103,37 @@ class AntigravityRuntimeTests(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["compatibility"], "BLOCKED")
 
+    def test_inspect_desktop_only_without_cli_reports_honest_capabilities(self):
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("adapters.antigravity.runtime.resolve_binary", side_effect=ValueError("Antigravity executable not found")),
+            patch("adapters.antigravity.runtime.inspect_app_version", side_effect=["2.41.1", None]),
+            patch("adapters.antigravity.runtime.subprocess.run") as run,
+        ):
+            os.environ.pop("AI_AUTO_ANTIGRAVITY_BIN", None)
+            result = inspect_runtime()
+        run.assert_not_called()
+        self.assertEqual(result["runtime"], "antigravity")
+        self.assertEqual(result["version"], "2.41.1")
+        self.assertEqual(result["desktop_app_version"], "2.41.1")
+        self.assertTrue(result["desktop_available"])
+        self.assertFalse(result["cli_available"])
+        self.assertIsNone(result["cli_version"])
+        self.assertEqual(result["supported_execution_modes"], ["desktop_interactive"])
+        self.assertEqual(result["compatibility"], "DETECTED_UNQUALIFIED")
+        self.assertEqual(result["qualification"], "not_qualified")
+        self.assertFalse(result["inference_performed"])
+
+    def test_inspect_raises_when_neither_cli_nor_desktop_found(self):
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("adapters.antigravity.runtime.resolve_binary", side_effect=ValueError("Antigravity executable not found")),
+            patch("adapters.antigravity.runtime.inspect_app_version", return_value=None),
+        ):
+            os.environ.pop("AI_AUTO_ANTIGRAVITY_BIN", None)
+            with self.assertRaises(ValueError):
+                inspect_runtime()
+
 
 class AntigravitySkillInstallationTests(unittest.TestCase):
     def setUp(self):
@@ -127,7 +168,7 @@ class AntigravitySkillInstallationTests(unittest.TestCase):
         outside = self.root / "outside"
         outside.mkdir()
         (self.root / ".agents").symlink_to(outside, target_is_directory=True)
-        with self.assertRaises(OSError):
+        with self.assertRaises((OSError, ValueError)):
             install_work(self.root, replace=True)
         self.assertEqual(list(outside.iterdir()), [])
         (self.root / ".agents").unlink()
@@ -261,7 +302,7 @@ class AntigravityLifecycleSmokeTests(unittest.TestCase):
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
             self.assertEqual(json.loads(recovered.stdout)["verification"]["command"], reg_cmd)
 
-            check_run = subprocess.run(shlex.split(reg_cmd), cwd=ROOT, capture_output=True, text=True, env=env)
+            check_run = subprocess.run(parse_host_command(reg_cmd), cwd=ROOT, capture_output=True, text=True, env=env)
             self.assertEqual(check_run.returncode, 0, check_run.stdout + check_run.stderr)
 
             accepted = run_cli(*task_base, "advance", env=env)
@@ -394,7 +435,7 @@ class AntigravityLifecycleSmokeTests(unittest.TestCase):
             reg_cmd = s2["verification"]["command"]
 
             # Execute verbatim host command, then ingest & finish with folded compact economics.
-            self.assertEqual(subprocess.run(shlex.split(reg_cmd), cwd=ROOT, capture_output=True, text=True, env=env).returncode, 0)
+            self.assertEqual(subprocess.run(parse_host_command(reg_cmd), cwd=ROOT, capture_output=True, text=True, env=env).returncode, 0)
             done = run_cli(*task_base, "advance", env=env)
             self.assertEqual(done.returncode, 0, done.stderr)
             d = json.loads(done.stdout)

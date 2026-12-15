@@ -1,10 +1,26 @@
 import json
+import re
 import shlex
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_interactive_attribution
 import test_task
+from core.platform_support import WINDOWS, decode_windows_handoff
+
+ROOT = Path(__file__).resolve().parents[1]
+TRUE_CMD = [sys.executable, "-c", "pass"]
+FALSE_CMD = [sys.executable, "-c", "raise SystemExit(1)"]
+
+
+def parse_host_command(command):
+    if WINDOWS:
+        match = re.search(r"--windows-handoff '([^']+)'$", command)
+        if match:
+            return [sys.executable, str(ROOT / "aiauto_local.py"), *decode_windows_handoff(match[1])]
+    return shlex.split(command)
 
 
 class DriveTests(unittest.TestCase):
@@ -19,7 +35,7 @@ class DriveTests(unittest.TestCase):
                                 return_value=fixture.base / "coordination"))
         self.enterContext(patch("core.execution.task.default_store", return_value=fixture.store))
         self.terminal = fixture.base / "fail"
-        self.checks = {name: ["/usr/bin/true"] for name in ("alpha", "beta", "gamma")}
+        self.checks = {name: list(TRUE_CMD) for name in ("alpha", "beta", "gamma")}
         self.budgets = ("--check-budget", "alpha", "3", "--check-budget", "beta", "4",
                         "--check-budget", "gamma", "5")
 
@@ -83,7 +99,7 @@ class DriveTests(unittest.TestCase):
         from adapters.codex.task_execution import host_verification
         from core.quality.collector import collect
 
-        argv = shlex.split(verification["command"])
+        argv = parse_host_command(verification["command"])
         command = tuple(argv[argv.index("--") + 1:])
         get = lambda key: Path(argv[argv.index(key) + 1])
         task_id = next(x.partition("=")[2] for x in argv if x.startswith("--task-id="))
@@ -263,7 +279,7 @@ class DriveTests(unittest.TestCase):
     def test_archived_host_metadata_cannot_prove_terminal_after_log_loss(self):
         from pathlib import Path
 
-        self.initialize(checks=self.checks | {"alpha": ["/usr/bin/false"]})
+        self.initialize(checks=self.checks | {"alpha": list(FALSE_CMD)})
         self.start_implementation()
         handoff = self.drive("--complete", "IMPLEMENT", *self.budgets)["verification"]
         self.assertEqual(self.execute_host(handoff).evidence.status, "FAIL")

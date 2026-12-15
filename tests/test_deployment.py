@@ -3,6 +3,7 @@ import unittest
 
 from pathlib import Path
 
+from core.platform_support import WINDOWS
 from adapters.codex.deployment import (
     COMPONENTS,
     RECEIPT,
@@ -11,6 +12,7 @@ from adapters.codex.deployment import (
 )
 
 
+@unittest.skipIf(WINDOWS, "Auxiliary Codex deployment bundle is unsupported on native Windows")
 class DeploymentTests(unittest.TestCase):
 
     def setUp(self):
@@ -194,7 +196,7 @@ class WorkSkillInstallationTests(unittest.TestCase):
         outside = self.root / "outside"
         outside.mkdir()
         (self.root / ".agents").symlink_to(outside, target_is_directory=True)
-        with self.assertRaises(OSError):
+        with self.assertRaises((OSError, ValueError)):
             self.install(replace=True)
         self.assertEqual(list(outside.iterdir()), [])
         (self.root / ".agents").unlink()
@@ -206,7 +208,7 @@ class WorkSkillInstallationTests(unittest.TestCase):
         pointer = self.skill / "controller-root"
         pointer.unlink()
         pointer.symlink_to(victim)
-        with self.assertRaises(OSError):
+        with self.assertRaises((OSError, ValueError)):
             self.install(replace=True)
         self.assertEqual(victim.read_text(), "keep")
         self.assertEqual(skill.read_text(), "custom instructions")
